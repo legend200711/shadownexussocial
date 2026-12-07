@@ -137,10 +137,6 @@ const NETWORK_FIRST_FILES_LAZY = [
   'snx-radio-dj.js',
   // Broadcast Engine — lazy-loaded by radio-studio feature; must always be fresh
   'snx-broadcast-engine.js',
-  // Preserved data/context services (not AI engine — ready for new AI integration)
-  'snx-shadow-memory.js',
-  'snx-shadow-conv-history.js',
-  'snx-shadow-adaptive.js',
 ];
 
 const PRECACHE_URLS = SHELL_FILES.map(f => BASE + f);
