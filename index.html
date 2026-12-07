@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-TV-QUIET-001">
+<meta name="snx-commit" content="SNS-2026-PUSH-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -8258,12 +8258,20 @@ body.arcade-fs-ios body::after { display:none !important; }
                 </label>
             </div>
 
-            <div class="settings-row" style="border-bottom:none;">
+            <div class="settings-row">
                 <div class="settings-label">
                     Push Notifications
                     <small id="pushStatusLabel">Checking permission…</small>
                 </div>
                 <button id="btnEnablePush" style="padding:6px 14px;font-size:12px;border-radius:10px;" onclick="requestPushPermission()">Enable</button>
+            </div>
+
+            <div class="settings-row" style="border-bottom:none;">
+                <div class="settings-label">
+                    Test notification
+                    <small id="snxPushTestStatus" aria-live="polite">Sends a push to this account's devices</small>
+                </div>
+                <button id="btnPushTest" style="padding:6px 14px;font-size:12px;border-radius:10px;" onclick="snxPushTest()">Send test</button>
             </div>
         </div>
 
@@ -12294,6 +12302,64 @@ body.arcade-fs-ios body::after { display:none !important; }
     }
   }
 
+  /* ── [SNS-PUSH] Real device push via the worker (BUILD SNS-2026-PUSH-001) ──
+     snxPushSend(targetUid, notifId) asks the worker to push the notification
+     doc notifications/{targetUid}/items/{notifId} that THIS user just created.
+     Resolves { handled:true } when the worker took care of it (sent, or skipped
+     on purpose: prefs / blocked / already sent). Resolves { handled:false }
+     when the app should fall back to the old pushQueue (worker not set up,
+     no registered devices, network error). Never throws.
+  ─────────────────────────────────────────────────────────────────────────── */
+  const SNX_PUSH_WORKER = 'https://yellow-term-11e6.nthntjrn.workers.dev';
+  let _snxPushDisabledUntil = 0;   // back off after the worker says "not configured"
+  window.snxPushSend = async function(targetUid, notifId) {
+      try {
+          if (!targetUid || !notifId || !currentUser) return { handled: false };
+          if (Date.now() < _snxPushDisabledUntil) return { handled: false };
+          const idToken = await currentUser.getIdToken();
+          const res = await fetch(SNX_PUSH_WORKER + '/push/notify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + idToken },
+              body: JSON.stringify({ targetUid, notifId }),
+          });
+          const j = await res.json().catch(() => ({}));
+          if (res.status === 503 && j.configured === false) {
+              _snxPushDisabledUntil = Date.now() + 10 * 60 * 1000;
+              return { handled: false };
+          }
+          if (!res.ok) { console.warn('[SNS-PUSH] worker', res.status, j.error || ''); return { handled: false }; }
+          if (j.sent > 0 || ['prefs', 'blocked', 'already', 'self'].includes(j.skipped)) return { handled: true, ...j };
+          return { handled: false, ...j };
+      } catch (e) {
+          console.warn('[SNS-PUSH] send failed:', e && e.message);
+          return { handled: false };
+      }
+  };
+
+  /* Settings → "Send me a test notification" */
+  window.snxPushTest = async function() {
+      const out = document.getElementById('snxPushTestStatus');
+      const say = (t, c) => { if (out) { out.textContent = t; out.style.color = c || '#8ab'; } };
+      if (!currentUser) { say('Sign in first.', '#f88'); return; }
+      if (!('Notification' in window) || Notification.permission !== 'granted') {
+          say('Turn on push notifications above first, then try again.', '#fc6'); return;
+      }
+      say('Sending…');
+      try {
+          if (typeof initPushNotifications === 'function') await initPushNotifications();
+          const idToken = await currentUser.getIdToken();
+          const res = await fetch(SNX_PUSH_WORKER + '/push/test', {
+              method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + idToken }, body: '{}',
+          });
+          const j = await res.json().catch(() => ({}));
+          if (res.status === 503 && j.configured === false) say('Push sending is not switched on yet on the server.', '#fc6');
+          else if (res.status === 429) say('Please wait a minute before testing again.', '#fc6');
+          else if (!res.ok) say('Could not send: ' + String(j.error || res.status).replace(/\.+$/, '') + '.', '#f88');
+          else if (j.sent > 0) say('Sent to ' + j.sent + (j.sent === 1 ? ' device' : ' devices') + '. It should arrive in a few seconds.', '#7d7');
+          else say('No devices registered for your account yet. Turn push on above, then try again.', '#fc6');
+      } catch (e) { say('Could not reach the server. Check your connection.', '#f88'); }
+  };
+
   /* ── Write a push notification entry to the target user's pushQueue ──
      The target device's onSnapshot listener picks this up and shows
      a real OS notification via navigator.serviceWorker.ready.showNotification().
@@ -12865,6 +12931,21 @@ body.arcade-fs-ios body::after { display:none !important; }
               return;
           }
 
+          if (event.data.type === 'SNX_OPEN_LIVE') {
+              // Tapped a 🔴 live notification → open that broadcast in-app (PUSH-001)
+              const rid = event.data.roomId;
+              if (!rid) return;
+              if (currentUser) window._snxOpenLiveRoom(rid);
+              else window._snxPendingLiveRoom = rid;
+              return;
+          }
+
+          if (event.data.type === 'SNX_PUSH_FG') {
+              // A device push arrived while the app is open — show it in-app too
+              if (currentUser && event.data.body) toastNotification('🔔 ' + event.data.body);
+              return;
+          }
+
           if (event.data.type === 'SNX_OPEN_NOTIFS') {
               // Navigate to Notification Center when tapping any non-message notification
               if (currentUser && typeof navTo === 'function') {
@@ -12876,18 +12957,35 @@ body.arcade-fs-ios body::after { display:none !important; }
       });
   }
 
+  // Open a live broadcast from a notification tap: go to Live, then open the
+  // viewer once live.js has loaded (same approach as the TV "Watch live" button).
+  window._snxOpenLiveRoom = function(roomId) {
+      if (!roomId) return;
+      const nav = window.realmNavTo || (typeof navTo === 'function' ? navTo : null);
+      if (nav) nav('livePage');
+      const t0 = Date.now();
+      (function open() {
+          if (typeof window.snxLiveOpenViewer === 'function') { window.snxLiveOpenViewer(roomId); return; }
+          if (Date.now() - t0 < 15000) setTimeout(open, 150);
+      })();
+  };
+
   // Handle cold-start query params (app was closed when notification was tapped)
   (function() {
       const _params  = new URLSearchParams(window.location.search);
       const _chatUid = _params.get('snxChat');
       const _page    = _params.get('snxPage');
+      const _live    = _params.get('snxLive');
       if (_chatUid) {
           window._snxPendingChatUid = _chatUid;
       }
       if (_page) {
           window._snxPendingPage = _page === 'notifications' ? 'notificationsPage' : _page;
       }
-      if (_chatUid || _page) {
+      if (_live) {
+          window._snxPendingLiveRoom = _live;
+      }
+      if (_chatUid || _page || _live) {
           // Strip params from URL bar without reload
           history.replaceState(null, '', window.location.pathname + window.location.hash);
       }
@@ -13321,6 +13419,12 @@ body.arcade-fs-ios body::after { display:none !important; }
               const _pendPage = window._snxPendingPage;
               window._snxPendingPage = null;
               setTimeout(() => navTo(_pendPage), 700);
+          }
+          // ── Flush pending live room (from ?snxLive= or SNX_OPEN_LIVE) ──
+          if (window._snxPendingLiveRoom) {
+              const _pendLive = window._snxPendingLiveRoom;
+              window._snxPendingLiveRoom = null;
+              setTimeout(() => window._snxOpenLiveRoom(_pendLive), 800);
           }
           if (typeof window._initStorySystem === 'function') window._initStorySystem();
           // Check if user has earned the OG badge — deferred 5s so it doesn't compete
@@ -14860,6 +14964,7 @@ body.arcade-fs-ios body::after { display:none !important; }
   ─────────────────────────────────────────────────────────────────────────── */
   async function pushNotification(targetUid, notif) {
       if (!targetUid || targetUid === currentUser.uid) return;
+      let _notifId = null;
       // 1. Write to canonical subcollection — one doc per notification
       try {
           const _notifDoc = {
@@ -14890,13 +14995,28 @@ body.arcade-fs-ios body::after { display:none !important; }
           };
           // Remove null fields to keep docs lean
           Object.keys(_notifDoc).forEach(k => { if (_notifDoc[k] === null) delete _notifDoc[k]; });
-          await addDoc(collection(db, 'notifications', targetUid, 'items'), _notifDoc);
+          const _nRef = await addDoc(collection(db, 'notifications', targetUid, 'items'), _notifDoc);
+          _notifId = _nRef && _nRef.id;
           console.log('[SNS-NOTIFY] notification-created', notif.type, '→', targetUid);
       } catch(e) {
           console.error('[SNS-NOTIFY][ERROR] notification-created', { op:'pushNotification', code:e.code, msg:e.message });
       }
 
-      // 2. Fire FCM push — completely non-blocking, never throws
+      // 2. Real device push through the worker (BUILD SNS-2026-PUSH-001).
+      //    Only when the worker can't deliver (not configured yet, offline…)
+      //    do we fall back to the old pushQueue below — never both.
+      //    Runs in the background so callers (e.g. sending a DM) never wait on it.
+      (async () => {
+          if (_notifId) {
+              const _res = await window.snxPushSend(targetUid, _notifId);
+              if (_res && _res.handled) return;
+          }
+          _snxQueuePush();
+      })().catch(() => {});
+      return;
+
+      // 3. Fallback: in-app pushQueue (old path) — non-blocking, never throws
+      function _snxQueuePush() {
       const pushTitles = {
           message: '💬 New Message', like: '❤️ Post Liked',
           comment: '💬 New Comment', reply: '↩️ New Reply',
@@ -14933,6 +15053,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           roomId:  notif.roomId  || '',
           url:     '/'
       }).catch(() => {});
+      }
   }
 
   window.processPostReaction = async (postId, type, element) => {
@@ -15529,13 +15650,7 @@ body.arcade-fs-ios body::after { display:none !important; }
       });
       // Canonical in-app notification (subcollection)
       pushNotification(targetUid, { type:'friendRequest', fromUid:currentUser.uid, fromName:userData.displayName, fromAvatar:userData.avatar||'' }).catch(()=>{});
-      // FCM push notification so the recipient gets an OS alert
-      sendPushToUser(targetUid, {
-          title: '🦋 Friend Request',
-          body:  `${userData.displayName} sent you a friend request`,
-          type:  'friendRequest',
-          url:   '/'
-      }).catch(() => {});
+      // (device push is sent by pushNotification above — PUSH-001)
       toastNotification("Friend request sent!");
       if (document.getElementById("searchInput").value) runSearch();
   };
@@ -15560,13 +15675,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           read: false, createdAt: serverTimestamp()
       }).catch(()=>{});
       pushNotification(fromUid, { type:'friendAccepted', fromUid:currentUser.uid, fromName:userData.displayName, fromAvatar:userData.avatar||'' }).catch(()=>{});
-      // Push notification to the person whose request was accepted
-      sendPushToUser(fromUid, {
-          title: '✅ Friend Request Accepted',
-          body:  `${userData.displayName} accepted your friend request`,
-          type:  'friendRequest',
-          url:   '/'
-      }).catch(() => {});
+      // (device push is sent by pushNotification above — PUSH-001)
       toastNotification(`Now friends with ${td.displayName}!`);
       renderFriendsPage();
       // Refresh profile-page friends list if it's currently visible
@@ -15648,11 +15757,7 @@ body.arcade-fs-ios body::after { display:none !important; }
       });
       // Canonical in-app notification (subcollection)
       pushNotification(targetUid, { type:'familyInvite', fromUid:currentUser.uid, fromName:md.displayName||md.username||'Someone', fromAvatar:md.avatar||'', message:optionalMsg||'' }).catch(()=>{});
-      sendPushToUser(targetUid, {
-          title: '❤️ Family Request',
-          body:  `${md.displayName||'Someone'} sent you a Family request`,
-          type:  'familyInvite', url: '/'
-      }).catch(()=>{});
+      // (device push is sent by pushNotification above — PUSH-001)
       toastNotification("Family request sent. ❤️");
       // Update button state immediately
       const btn = document.getElementById("btnAddFamilyAction");
@@ -15684,11 +15789,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           read: false, createdAt: serverTimestamp()
       }).catch(()=>{});
       pushNotification(fromUid, { type:'familyAccepted', fromUid:currentUser.uid, fromName:myName, fromAvatar:md.avatar||'' }).catch(()=>{});
-      sendPushToUser(fromUid, {
-          title: '❤️ Family Request Accepted',
-          body:  `You and @${md.username||myName} are now Family on Shadow Nexus Social`,
-          type:  'familyAccepted', url: '/'
-      }).catch(()=>{});
+      // (device push is sent by pushNotification above — PUSH-001)
       toastNotification(`You and @${td.username||theirName} are now Family! ❤️`);
       renderFriendsPage();
       if (activeProfileUid === currentUser.uid) {
@@ -31805,8 +31906,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-TV-QUIET-001';
-  var SW_VER   = 'v113';
+  var BUILD_ID = 'SNS-2026-PUSH-001';
+  var SW_VER   = 'v114';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32084,10 +32185,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-TV-QUIET-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-PUSH-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v113' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v114' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32202,8 +32303,8 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-TV-QUIET-001';
-  var _SNX_SW_VER   = 'v113';
+  var _SNX_BUILD    = 'SNS-2026-PUSH-001';
+  var _SNX_SW_VER   = 'v114';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
 

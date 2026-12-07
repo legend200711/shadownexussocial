@@ -38,8 +38,8 @@
  *   v100
  */
 
-const CACHE_VERSION = 'v113';
-const BUILD_ID      = 'SNS-2026-TV-QUIET-001';
+const CACHE_VERSION = 'v114';
+const BUILD_ID      = 'SNS-2026-PUSH-001';
 const CACHE_NAME    = `shadow-nexus-${CACHE_VERSION}`;
 const MEDIA_CACHE   = `shadow-nexus-media-${CACHE_VERSION}`;
 
@@ -417,4 +417,81 @@ self.addEventListener('message', (event) => {
       }).catch(() => {});
     }
   }
+});
+
+/* ══════════════════════════════════════════════════════════════════════════
+   PUSH NOTIFICATIONS — BUILD SNS-2026-PUSH-001
+   script.js registers THIS file at scope './', so the app's FCM token is bound
+   to this service worker (not firebase-messaging-sw.js). FCM data messages
+   therefore arrive here as plain Web Push events:
+     { data: { title, body, type, fromUid, roomId, notifId, tag }, from, … }
+   We always show a notification (required on iOS for every push), and tell any
+   visible app tab so it can show an in-app toast too.
+   ══════════════════════════════════════════════════════════════════════════ */
+const PUSH_ICON  = BASE + 'icon-192.png';
+const PUSH_BADGE = BASE + 'favicon-32x32.png';
+
+function _pushVibrate(type) {
+  if (type === 'message')       return [120, 60, 120, 60, 120];
+  if (type === 'system')        return [300, 100, 300];
+  if (type === 'friendRequest') return [200, 100, 200];
+  if (type === 'live')          return [100, 50, 100, 50, 100];
+  return [200, 100, 200];
+}
+
+self.addEventListener('push', (event) => {
+  let payload = {};
+  try { payload = event.data ? event.data.json() : {}; } catch (_) {
+    try { payload = { data: { body: event.data.text() } }; } catch (__) {}
+  }
+  const d     = payload.data || {};
+  const n     = payload.notification || {};
+  const type  = d.type || 'system';
+  const title = n.title || d.title || '🔔 Shadow Nexus Social';
+  const body  = n.body  || d.body  || 'You have a new notification';
+  const tag   = d.tag || ('snx-' + type + '-' + (d.notifId || Date.now()));
+
+  event.waitUntil((async () => {
+    try {
+      const wins = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+      wins.filter(c => c.visibilityState === 'visible')
+          .forEach(c => c.postMessage({ type: 'SNX_PUSH_FG', title, body, pushType: type }));
+    } catch (_) {}
+    try {
+      await self.registration.showNotification(title, {
+        body, tag, renotify: true,
+        icon: PUSH_ICON, badge: PUSH_BADGE,
+        vibrate: _pushVibrate(type),
+        requireInteraction: type === 'message' || type === 'live',
+        data: { type, fromUid: d.fromUid || '', roomId: d.roomId || '' },
+      });
+    } catch (err) { console.warn('[SW-PUSH] showNotification failed:', err && err.message); }
+  })());
+});
+
+// Tapping a notification — also covers the ones the open app shows itself
+// (pushQueue / foreground), which previously had no click handler here.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data    = event.notification.data || {};
+  const type    = data.type    || '';
+  const fromUid = data.fromUid || '';
+  const roomId  = data.roomId  || '';
+
+  let msg = { type: 'SNX_OPEN_NOTIFS' };
+  let url = BASE + '?snxPage=notifications';
+  if (type === 'message' && fromUid) { msg = { type: 'SNX_OPEN_CHAT', fromUid }; url = BASE + '?snxChat=' + encodeURIComponent(fromUid); }
+  else if (type === 'live' && roomId) { msg = { type: 'SNX_OPEN_LIVE', roomId }; url = BASE + '?snxLive=' + encodeURIComponent(roomId); }
+  else if (type === 'test')           { msg = null; url = BASE; }
+
+  event.waitUntil((async () => {
+    const wins = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const app = wins.find(c => { try { return new URL(c.url).pathname.startsWith(BASE); } catch (_) { return false; } });
+    if (app) {
+      try { await app.focus(); } catch (_) {}
+      if (msg) app.postMessage(msg);
+      return;
+    }
+    return clients.openWindow(url);
+  })());
 });

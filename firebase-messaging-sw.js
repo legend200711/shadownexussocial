@@ -79,19 +79,20 @@ messaging.onBackgroundMessage((payload) => {
   const type    = data.type    || 'announcement';
   const fromUid = data.fromUid || '';
   const roomId  = data.roomId  || '';
-  const title   = notif.title || TYPE_TITLES[type] || '🔔 Shadow Nexus Social';
+  const title   = notif.title || data.title || TYPE_TITLES[type] || '🔔 Shadow Nexus Social';
   const body    = notif.body  || data.body || 'You have a new notification';
 
-  // For live notifications the tap should open the live room directly
+  // For live notifications the tap opens the app straight into that room
+  // (PUSH-001: live.html no longer exists).
   const targetUrl = type === 'live' && roomId
-    ? APP_URL + 'live.html#watch=' + roomId
+    ? APP_URL + '?snxLive=' + encodeURIComponent(roomId)
     : APP_URL;
 
   return self.registration.showNotification(title, {
     body,
     icon:     ICON,
     badge:    BADGE,
-    tag:      `snx-${type}-${fromUid || Date.now()}`,
+    tag:      data.tag || `snx-${type}-${fromUid || Date.now()}`,
     renotify: true,
     vibrate:  vibrateFor(type),
     requireInteraction: type === 'message' || type === 'system' || type === 'live',
@@ -115,13 +116,14 @@ self.addEventListener('notificationclick', (event) => {
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
       // Find any open app tab (match on the base path)
       const appTab  = list.find(c => c.url.includes(SNX_BASE.replace(/\/$/, '')));
-      const liveTab = list.find(c => c.url.includes('live.html'));
 
       if (type === 'live' && roomId) {
-        const liveUrl = APP_URL + 'live.html#watch=' + roomId;
-        if (liveTab) { liveTab.focus(); return; }
-        if (appTab)  { appTab.focus();  return appTab.navigate ? appTab.navigate(liveUrl) : clients.openWindow(liveUrl); }
-        return clients.openWindow(liveUrl);
+        if (appTab) {
+          appTab.focus();
+          appTab.postMessage({ type: 'SNX_OPEN_LIVE', roomId });
+          return;
+        }
+        return clients.openWindow(APP_URL + '?snxLive=' + encodeURIComponent(roomId));
       }
 
       if (type === 'message' && fromUid) {

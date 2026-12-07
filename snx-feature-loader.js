@@ -142,8 +142,8 @@
       scripts: [
         'snx-tv.js?v=SNS-2026-TV-QUIET-001',
         'snx-tv-submit.js?v=SNS-2026-TV-MODERATE-001',
-        'snx-tv-review.js?v=SNS-2026-TV-MODERATE-001',
-        'snx-tv-schedule.js?v=SNS-2026-TV-SCHEDULE-001',
+        'snx-tv-review.js?v=SNS-2026-PUSH-001',
+        'snx-tv-schedule.js?v=SNS-2026-PUSH-001',
         'snx-tv-live.js?v=SNS-2026-TV-LIVE-001'
       ],
       esModules: [],
