@@ -1799,18 +1799,70 @@ service cloud.firestore {
       allow create, update, delete: if isFounderEmail();
     }
 
-    // ── tv_submissions — user content submissions ─────────────────────────
-    //   CREATE: any signed-in user (to submit content for review)
-    //   READ:   submitter may read their own; Founder may read all
-    //   UPDATE/DELETE: Founder only (approve / reject)
+    // ── tv_submissions — member content submissions (SNS-2026-TV-SUBMIT-001) ──
+    //   Written by snx-tv-submit.js.  A submission can NEVER reach a broadcast
+    //   playlist by itself: playlists (tv_library / tv_channel_items) are
+    //   Founder-write-only, and only the Founder can change a submission.
+    //
+    //   CREATE: signed-in, non-anonymous member, as themselves, status 'pending',
+    //           rights + rules confirmed, only known fields, the file must live
+    //           in the member's own submissions/{uid}/ folder on the TV worker,
+    //           and size / channel must match the submission type:
+    //             clip  — video ≤ 500 MB     video — video ≤ 2 GB
+    //             song  — audio ≤ 200 MB, Shadow Music TV only
+    //   READ:   the submitter (their own) or the Founder
+    //   UPDATE: Founder only (approve / reject / notes)
+    //   DELETE: Founder, or the submitter while it is still pending (withdraw)
+    function tvSubChannels() {
+      return ['nexus-live', 'music', 'funny', 'gaming', 'creator'];
+    }
+    function tvSubShapeOk(d) {
+      return (d.kind == 'clip'  && d.mediaKind == 'video' && d.fileSize <= 500 * 1024 * 1024)
+          || (d.kind == 'video' && d.mediaKind == 'video' && d.fileSize <= 2048 * 1024 * 1024)
+          || (d.kind == 'song'  && d.mediaKind == 'audio' && d.fileSize <= 200 * 1024 * 1024
+              && d.requestedChannel == 'music');
+    }
     match /tv_submissions/{subId} {
       allow create: if isSignedIn()
+        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && request.resource.data.keys().hasOnly([
+             'submitterUid', 'submitterName', 'submitterUsername', 'submitterAvatar',
+             'kind', 'mediaKind', 'title', 'description', 'requestedChannel',
+             'url', 'key', 'mimeType', 'fileSize', 'duration',
+             'ownershipConfirmed', 'rulesAccepted', 'status', 'createdAt'])
+        && request.resource.data.keys().hasAll([
+             'submitterUid', 'kind', 'mediaKind', 'title', 'requestedChannel',
+             'url', 'key', 'fileSize', 'ownershipConfirmed', 'rulesAccepted',
+             'status', 'createdAt'])
         && request.resource.data.submitterUid == request.auth.uid
-        && request.resource.data.status == 'pending';
+        && request.resource.data.status == 'pending'
+        && request.resource.data.ownershipConfirmed == true
+        && request.resource.data.rulesAccepted == true
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 120
+        && (!('description' in request.resource.data)
+            || (request.resource.data.description is string
+                && request.resource.data.description.size() <= 500))
+        && request.resource.data.requestedChannel in tvSubChannels()
+        && request.resource.data.fileSize is int
+        && request.resource.data.fileSize > 0
+        && (!('duration' in request.resource.data)
+            || (request.resource.data.duration is number
+                && request.resource.data.duration > 0
+                && request.resource.data.duration <= 3600))
+        && request.resource.data.key is string
+        && request.resource.data.key.matches('submissions/' + request.auth.uid + '/[A-Za-z0-9_.-]+')
+        && request.resource.data.url == 'https://yellow-term-11e6.nthntjrn.workers.dev/' + request.resource.data.key
+        && tvSubShapeOk(request.resource.data);
       allow read: if isFounderEmail()
         || (isSignedIn() && resource.data.submitterUid == request.auth.uid);
       allow update: if isFounderEmail();
-      allow delete: if isFounderEmail();
+      allow delete: if isFounderEmail()
+        || (isSignedIn()
+            && resource.data.submitterUid == request.auth.uid
+            && resource.data.status == 'pending');
     }
 
     // ── tv_settings — channel settings ───────────────────────────────────
