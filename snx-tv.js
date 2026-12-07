@@ -30,7 +30,7 @@
      CONSTANTS
   ════════════════════════════════════════════════════════════ */
 
-  const BUILD  = 'SNS-2026-TV-NETWORK-001';
+  const BUILD  = 'SNS-2026-TV-MODERATE-001';
   const WORKER = 'https://yellow-term-11e6.nthntjrn.workers.dev';
   const LOG    = '[SNX-TV]';
 
@@ -1286,6 +1286,7 @@
       if (npSub)   npSub.textContent   = '';
       if (npArt)   { npArt.innerHTML = '📺'; npArt.style.backgroundImage = ''; }
       if (npChannel && _activeChannel) npChannel.textContent = _activeChannel.name;
+      _renderReport(null);
       _updateHomeHero(null);
       return;
     }
@@ -1301,6 +1302,7 @@
     }
     if (npChannel && _activeChannel) npChannel.textContent = _activeChannel.name;
     _renderCredit(item);
+    _renderReport(item);
     if (npArt) {
       const art = item.artworkUrl || (_activeChannel && _activeChannel.artworkUrl) || '';
       if (art) {
@@ -1333,6 +1335,23 @@
     el.setAttribute('aria-label', 'Open the profile of ' + handle);
     el.style.display = 'inline-flex';
     el.onclick = () => _openCreator(item.creatorUid);
+  }
+
+  /** 🚩 Report: opens the site's existing report form (reports, type 'tv'). */
+  function _renderReport(item) {
+    const el = _el('snxTvNpReport');
+    if (!el) return;
+    const ok = item && item.id && !item._legacy && typeof global.snxOpenReportModal === 'function';
+    el.style.display = ok ? '' : 'none';
+    el.onclick = ok ? () => _reportItem(item) : null;
+  }
+
+  function _reportItem(item) {
+    if (!item || typeof global.snxOpenReportModal !== 'function') return;
+    // The report form sits under fullscreen video; leave fullscreen first
+    try { if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen(); } catch (_) {}
+    const where = _activeChannel ? ' on ' + (_activeChannel.name || _activeChannel.id) : '';
+    global.snxOpenReportModal('tv', item.id, item.creatorUid || '', 'TV: "' + (item.title || 'Untitled') + '"' + where);
   }
 
   function _openCreator(uid) {
@@ -2822,6 +2841,7 @@
             '<button type="button" class="snx-tv-np-credit" id="snxTvNpCredit" style="display:none;align-items:center;gap:6px;margin-top:4px;padding:3px 10px 3px 3px;border-radius:999px;border:1px solid rgba(0,174,239,.35);background:rgba(0,174,239,.08);color:#8fd8ff;font-size:12px;font-weight:700;cursor:pointer;max-width:100%;"></button>',
           '</div>',
           '<div class="snx-tv-np-channel" id="snxTvNpChannel"></div>',
+          '<button type="button" id="snxTvNpReport" title="Report this" aria-label="Report what is playing" style="display:none;flex:0 0 auto;margin-left:6px;min-height:32px;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,170,0,.4);background:rgba(255,170,0,.08);color:#ffaa44;font-size:12px;font-weight:700;cursor:pointer;">🚩 Report</button>',
         '</div>',
 
         /* ── TV Guide (collapsible, in player view) ── */

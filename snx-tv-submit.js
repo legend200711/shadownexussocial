@@ -1,6 +1,6 @@
 /**
  * snx-tv-submit.js — Shadow Nexus TV · Member Submissions
- * Build: SNS-2026-TV-SUBMIT-001
+ * Build: SNS-2026-TV-MODERATE-001
  *
  * Lets members send a video, a funny clip or a song to Shadow Nexus TV.
  * Every submission starts as status:'pending' and is NEVER broadcast until
@@ -16,8 +16,12 @@
  *      loads the whole file into memory.
  *   4. A /tv_submissions/{id} document is written with status:'pending'.
  *
+ * Limits: 5 submissions per member per day (UTC), counted in
+ * /tv_submit_quota/{uid} which Firestore rules require to be bumped in the
+ * same batch as the submission.  Suspended members cannot submit.
+ *
  * Members can see their own submissions and withdraw one that is still
- * pending.  Nothing here writes to tv_library / tv_channel_items, so a
+ * pending (the uploaded file is deleted too).  Nothing here writes to tv_library / tv_channel_items, so a
  * submission cannot reach a broadcast playlist on its own.
  *
  * Public API (window.SNXTvSubmit):
@@ -32,9 +36,12 @@
 
 (function (global) {
 
-  const VERSION  = 'SNS-2026-TV-SUBMIT-001';
+  const VERSION  = 'SNS-2026-TV-MODERATE-001';
   const WORKER   = 'https://yellow-term-11e6.nthntjrn.workers.dev';
   const COL_SUBS = 'tv_submissions';
+  const COL_QUOTA = 'tv_submit_quota';
+  const DAILY_LIMIT = 5;            // must match firestore.rules
+  const DAY_MS   = 86400000;
   const LOG      = '[SNX-TV-SUBMIT]';
   const MB       = 1024 * 1024;
   const CHUNK    = 8 * MB;          // R2 multipart parts must be ≥ 5 MiB
@@ -78,6 +85,7 @@
   let _kind = 'clip';
   let _busy = false;
   let _mineUnsub = null;
+  let _mineKeys = {};               // submission id → storage key (for withdraw cleanup)
 
   /* ── helpers ─────────────────────────────────────────────── */
 
@@ -235,7 +243,7 @@
           '<button class="snx-tvs-tab" data-tab="mine">My submissions</button>' +
         '</div>' +
         '<div id="snxTvSubNew">' +
-          '<div class="snx-tvs-hint" style="margin-top:0;">The Founder reviews every submission. Only approved content goes on air, credited to your username.</div>' +
+          '<div class="snx-tvs-hint" style="margin-top:0;">The Founder reviews every submission. Only approved content goes on air, credited to your username. Up to ' + DAILY_LIMIT + ' submissions a day.</div>' +
           '<span class="snx-tvs-label">What are you sending?</span>' +
           '<div class="snx-tvs-kinds">' + kindBtns + '</div>' +
           '<div class="snx-tvs-hint" id="snxTvSubKindHint"></div>' +
@@ -321,6 +329,39 @@
     return { duration: dur || null };
   }
 
+  function _isFounder() { return global._snxRole === 'founder'; }
+  function _nowMs() {
+    const tv = global.SNXTv;
+    return (tv && typeof tv._serverNow === 'function') ? tv._serverNow() : Date.now();
+  }
+
+  /** { day, used } for today (UTC day number, as the rules compute it). */
+  async function _quotaToday(uid) {
+    const day = Math.floor(_nowMs() / DAY_MS);
+    try {
+      const { doc, getDoc } = _fs();
+      const snap = await getDoc(doc(_db(), COL_QUOTA, uid));
+      const d = snap.exists() ? snap.data() : null;
+      return { day, used: d && Number(d.day) === day ? (Number(d.count) || 0) : 0 };
+    } catch (e) {
+      // Rules not deployed yet (collection unknown) — let the write decide
+      return { day, used: 0 };
+    }
+  }
+
+  /** Best-effort delete of one of the member's own uploaded files. */
+  async function _deleteOwnFile(key) {
+    const user = _user();
+    if (!user || !key || key.indexOf('submissions/' + user.uid + '/') !== 0) return;
+    try {
+      const idToken = await user.getIdToken();
+      await fetch(WORKER + '/r2/delete', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken, r2Key: key, ownerId: user.uid }),
+      });
+    } catch (e) { console.warn(LOG, 'file cleanup failed', e && e.message); }
+  }
+
   async function _submit() {
     if (_busy) return;
     const user = _user();
@@ -337,10 +378,18 @@
     if (!_el('snxTvSubOwn').checked)   { _status('Please confirm you have the rights to share this.', 'err'); return; }
     if (!_el('snxTvSubRules').checked) { _status('Please confirm it follows the community rules.', 'err'); return; }
 
+    if ((global._snxUserData || {}).suspended === true) { _status('Your account is suspended, so you cannot submit right now.', 'err'); return; }
+
     _busy = true;
     const btn = _el('snxTvSubBtn');
     btn.disabled = true;
     _status('Checking your file…');
+    const founder = _isFounder();
+    const quota = founder ? null : await _quotaToday(user.uid);
+    if (quota && quota.used >= DAILY_LIMIT) {
+      _status('You have sent ' + DAILY_LIMIT + ' submissions today — the daily limit. Please try again tomorrow.', 'err');
+      _busy = false; btn.disabled = false; return;
+    }
     const v = await _validate(file);
     if (v.err) { _status(v.err, 'err'); _busy = false; btn.disabled = false; return; }
 
@@ -349,13 +398,15 @@
     bar.style.width = '0%';
     _status('Uploading… keep this screen open.');
 
+    let uploadedKey = '';
     try {
       const ext = ((file.name.split('.').pop() || '').toLowerCase().replace(/[^a-z0-9]/g, '') || (k.mediaKind === 'audio' ? 'mp3' : 'mp4')).slice(0, 8);
       const key = 'submissions/' + user.uid + '/tv_' + _rid() + '.' + ext;
       const up = await _chunkedUpload(file, key, pct => { bar.style.width = pct + '%'; });
+      uploadedKey = up.key || key;
 
       const ud = global._snxUserData || {};
-      const { collection, addDoc, serverTimestamp } = _fs();
+      const { collection, addDoc, serverTimestamp, doc, writeBatch } = _fs();
       const data = {
         submitterUid:      user.uid,
         submitterName:     String(ud.displayName || user.displayName || '').slice(0, 80),
@@ -376,7 +427,24 @@
         createdAt:         serverTimestamp(),
       };
       if (v.duration) data.duration = v.duration;
-      await addDoc(collection(_db(), COL_SUBS), data);
+      if (quota && writeBatch) {
+        // Submission + today's counter in one write (the rules check both)
+        const batch = writeBatch(_db());
+        batch.set(doc(_db(), COL_QUOTA, user.uid), { day: quota.day, count: quota.used + 1 });
+        batch.set(doc(collection(_db(), COL_SUBS)), data);
+        try {
+          await batch.commit();
+        } catch (e) {
+          // Older rules (before the daily limit) do not know the counter
+          // document; a plain write is still checked by those rules.
+          if (!/permission|insufficient/i.test(String((e && (e.code || e.message)) || ''))) throw e;
+          try { await addDoc(collection(_db(), COL_SUBS), data); }
+          catch (_) { throw e; }
+        }
+      } else {
+        await addDoc(collection(_db(), COL_SUBS), data);
+      }
+      uploadedKey = '';
 
       _status('✓ Sent! The Founder will review it. You can follow it under "My submissions".', 'ok');
       _el('snxTvSubFile').value = '';
@@ -388,7 +456,8 @@
       setTimeout(() => { prog.style.display = 'none'; }, 1200);
     } catch (e) {
       console.warn(LOG, 'submit failed', e);
-      _status('Could not send: ' + (e && e.message ? e.message : 'unknown error') + '. Please try again.', 'err');
+      if (uploadedKey) _deleteOwnFile(uploadedKey);   // don't leave an orphan file
+      _status('Could not send: ' + (e && e.message ? String(e.message).replace(/\.+$/, '') : 'unknown error') + '. Please try again.', 'err');
       prog.style.display = 'none';
     } finally {
       _busy = false;
@@ -411,6 +480,8 @@
       snap.forEach(d => rows.push({ id: d.id, ...d.data() }));
       const ms = v => (v && typeof v.toMillis === 'function') ? v.toMillis() : (Number(v) || 0);
       rows.sort((a, b) => ms(b.createdAt) - ms(a.createdAt));
+      _mineKeys = {};
+      rows.forEach(r => { if (r.key) _mineKeys[r.id] = r.key; });
       _renderMine(rows);
     }, err => {
       console.warn(LOG, 'my submissions error', err);
@@ -431,6 +502,7 @@
           (r.duration ? ' · ' + _fmtTime(r.duration) : '') + '</div>' +
         '<div class="snx-tvs-item-meta" style="color:' + st.color + ';font-weight:700;">' + st.text + '</div>' +
         (r.reviewNote ? '<div class="snx-tvs-item-note">Note from the Founder: ' + _esc(r.reviewNote) + '</div>' : '') +
+        (r.removedNote ? '<div class="snx-tvs-item-note">Taken off air: ' + _esc(r.removedNote) + '</div>' : '') +
         (r.status === 'pending'
           ? '<button class="snx-tvs-withdraw" onclick="window.SNXTvSubmit._withdraw(' + JSON.stringify(r.id).replace(/"/g, '&quot;') + ', this)">Withdraw</button>'
           : '') +
@@ -454,8 +526,10 @@
     delete _armed[id];
     if (btn) { btn.disabled = true; btn.textContent = 'Withdrawing…'; }
     try {
+      const key = _mineKeys[id];
       const { doc, deleteDoc } = _fs();
       await deleteDoc(doc(_db(), COL_SUBS, id));
+      if (key) _deleteOwnFile(key);
     } catch (e) {
       if (btn) { btn.disabled = false; btn.textContent = 'Withdraw'; }
       alert('Could not withdraw: ' + (e && e.message));

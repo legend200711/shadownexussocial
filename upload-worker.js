@@ -1469,7 +1469,10 @@ async function handleR2Delete(request, env, cors, sec) {
                || safeKey.startsWith(`posts/${safeOwnerId}/`)
                || safeKey.startsWith(`radio/${safeOwnerId}/`)
                || safeKey.startsWith(`themes/${safeOwnerId}/`)
-               || safeKey.startsWith(`users/${safeOwnerId}/`);
+               || safeKey.startsWith(`users/${safeOwnerId}/`)
+               // Shadow Nexus TV: a member may delete their own submission file
+               // (used when they withdraw a pending submission).
+               || safeKey.startsWith(`submissions/${safeOwnerId}/`);
   if (!ownsKey) {
     return new Response(JSON.stringify({ error: 'Forbidden: key does not belong to owner' }), {
       status: 403, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' })
@@ -2371,8 +2374,10 @@ async function handleTvDeleteMedia(request, env, cors, sec) {
   try { body = await request.json(); }
   catch (_) { body = {}; }
   const key = (body.key || '').replace(/\.\./g, '');
-  if (!key || !key.startsWith('tv/')) {
-    return new Response(JSON.stringify({ error: 'Invalid or missing key — must start with tv/' }), {
+  // tv/…          — Founder library uploads
+  // submissions/… — member TV submissions the Founder declined or took off air
+  if (!key || !(key.startsWith('tv/') || key.startsWith('submissions/'))) {
+    return new Response(JSON.stringify({ error: 'Invalid or missing key — must start with tv/ or submissions/' }), {
       status: 400, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' })
     });
   }
@@ -2442,6 +2447,9 @@ export default {
     if (url.pathname === '/tv/upload-media-library') return handleTvUploadLibrary(request, env, cors, sec);
     if (url.pathname === '/tv/upload-media') return handleTvUpload(request, env, cors, sec);
     if (url.pathname === '/tv/delete-media') return handleTvDeleteMedia(request, env, cors, sec);
+
+    // ── Owner-scoped R2 delete (members deleting their own files) ──
+    if (url.pathname === '/r2/delete') return handleR2Delete(request, env, cors, sec);
 
 
     // ── Supabase proxy endpoints (Music Hub 2.0) ──
