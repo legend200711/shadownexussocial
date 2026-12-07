@@ -119,6 +119,15 @@
   };
   window.snxIsUserOnline = function (u) { return window.snxPresenceOf(u) === 'online'; };
   window.SNX_PRESENCE_FRESH_MS = FRESH_MS;
+
+  /* DM: is message m hidden for uid? (deleted just for them, or older than
+     the moment they deleted the whole conversation — clearedAt_<uid>) */
+  window.snxMsgHiddenFor = function (m, chatData, uid) {
+    if (!m || !uid) return true;
+    if (m['deletedFor_' + uid]) return true;
+    var cleared = chatData && chatData['clearedAt_' + uid];
+    return !!(cleared && (m.timestamp || 0) <= cleared);
+  };
 })();
 </script>
 <!-- ══════════════════════════════════════════════════════════════
@@ -1281,6 +1290,9 @@ input:focus, textarea:focus, select:focus {
 }
 .snx-upload-clear:hover { background:rgba(255,51,102,0.1); }
 
+/* Long-press opens our own menu — stop iOS's callout / text selection from covering it */
+.ipc-modal-bubble { -webkit-touch-callout: none; }
+.inbox-conv-item  { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 /* ── Message context menu ── */.msg-ctx-menu {
     position:fixed; z-index:9000;
     background:#060d1e; border:1px solid rgba(0,174,239,0.35);
@@ -7942,7 +7954,7 @@ body.arcade-fs-ios body::after { display:none !important; }
     <div class="inbox-del-card">
         <div class="inbox-del-icon">🗑️</div>
         <div class="inbox-del-title">Delete Conversation?</div>
-        <div class="inbox-del-body" id="inboxDelConvBody">This will remove the conversation from your inbox. The other person will still see it unless they also delete it.</div>
+        <div class="inbox-del-body" id="inboxDelConvBody">This deletes the whole conversation and all its messages for you. The other person will still see their copy unless they also delete it.</div>
         <div class="inbox-del-btns">
             <button class="inbox-del-cancel" onclick="inboxDelConvClose()">Cancel</button>
             <button class="inbox-del-confirm" id="inboxDelConvConfirmBtn" onclick="inboxDelConvConfirm()">🗑 Delete</button>
@@ -17429,8 +17441,10 @@ body.arcade-fs-ios body::after { display:none !important; }
         let previewText = lastText ? esc(lastText.substring(0,68)) : '<em style="color:#2a4060">No messages yet</em>';
         if (otherTyping) previewText = '<span style="color:#00AEEF;font-style:italic;">Typing…</span>';
         return `<div class="inbox-conv-item${unreadCls}${pinnedCls}${activeCls}"
-            onclick="inboxOpenConv('${esc(otherUid)}')"
+            onclick="if(Date.now()-(window._ibConvLongPressAt||0)<700)return;inboxOpenConv('${esc(otherUid)}')"
             oncontextmenu="inboxConvRightClick(event,'${esc(otherUid)}')"
+            ontouchstart="inboxConvTouchStart(event,'${esc(otherUid)}')"
+            ontouchend="inboxConvTouchEnd()" ontouchmove="inboxConvTouchEnd()" ontouchcancel="inboxConvTouchEnd()"
             data-uid="${esc(otherUid)}"
             data-pinned="${pinned ? '1' : '0'}"
             data-muted="${muted ? '1' : '0'}">
@@ -17557,7 +17571,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                 // Find the last message visible to this user (skip ones soft-deleted for them)
                 let lastMsg = null;
                 for (let _i = msgs.length - 1; _i >= 0; _i--) {
-                    if (!msgs[_i][`deletedFor_${currentUser.uid}`]) { lastMsg = msgs[_i]; break; }
+                    if (!snxMsgHiddenFor(msgs[_i], data, currentUser.uid)) { lastMsg = msgs[_i]; break; }
                 }
                 const lastText = lastMsg
                     ? (lastMsg.deleted
@@ -17791,15 +17805,15 @@ body.arcade-fs-ios body::after { display:none !important; }
         const atBot = forceBottom || msgBox.scrollHeight - msgBox.scrollTop <= msgBox.clientHeight + 100;
         msgBox.innerHTML = '';
 
-        if (!list.length) {
+        if (!list.some(m => !snxMsgHiddenFor(m, cData, currentUser.uid))) {
             msgBox.innerHTML = `<div class="ipc-modal-empty"><div class="ipc-modal-empty-icon">👋</div>
                 <div class="ipc-modal-empty-text">Say hello to <strong style="color:#4db8ff">${_ibEsc(_ibActiveData?.displayName||'?')}</strong>!<br>
                 <span style="font-size:12px;color:#2a4a6a;">Messages are saved and visible to both of you.</span></div></div>`;
         } else {
             let lastDate = '';
             list.forEach((m, idx) => {
-                // Skip messages soft-deleted for this user
-                if (m[`deletedFor_${currentUser.uid}`]) return;
+                // Skip messages deleted for this user / cleared with the conversation
+                if (snxMsgHiddenFor(m, cData, currentUser.uid)) return;
 
                 const isMine = m.sender === currentUser.uid;
                 const isLast = idx === list.length - 1;
@@ -18026,6 +18040,9 @@ body.arcade-fs-ios body::after { display:none !important; }
                     // Restore conversation if recipient had previously deleted/archived it
                     [`deleted_${capturedTgtUid}`]:  false,
                     [`archived_${capturedTgtUid}`]: false,
+                    // Sender had deleted this chat → messaging again restores it
+                    ...(snap.exists() && snap.data()[`deleted_${currentUser.uid}`]
+                        ? { [`deleted_${currentUser.uid}`]: false, [`archived_${currentUser.uid}`]: false } : {}),
                 };
                 tx.set(chatRef, upd, { merge: true });
             });
@@ -18167,9 +18184,24 @@ body.arcade-fs-ios body::after { display:none !important; }
     window.inboxConvRightClick = function(e, uid) {
         e.preventDefault();
         e.stopPropagation();
+        if (Date.now() - (window._ibConvLongPressAt || 0) < 700) return; // already opened by long-press
         _ibCtxUid = uid;
         _ibShowConvCtxMenu(e.clientX, e.clientY);
     };
+
+    // ── Long-press on conv row (iPhone never fires contextmenu) ──
+    let _ibConvPressTimer = null;
+    window.inboxConvTouchStart = function(e, uid) {
+        clearTimeout(_ibConvPressTimer);
+        const t = e.touches && e.touches[0];
+        const x = t ? t.clientX : 0, y = t ? t.clientY : 0;
+        _ibConvPressTimer = setTimeout(() => {
+            window._ibConvLongPressAt = Date.now();
+            _ibCtxUid = uid;
+            _ibShowConvCtxMenu(x, y);
+        }, 500);
+    };
+    window.inboxConvTouchEnd = function() { clearTimeout(_ibConvPressTimer); };
 
     // ── Show conversation context menu ────────────────────────
     function _ibShowConvCtxMenu(x, y) {
@@ -18178,6 +18210,7 @@ body.arcade-fs-ios body::after { display:none !important; }
         // Close any open message context menu first
         const mc = document.getElementById('msgCtxMenu');
         if (mc) mc.style.display = 'none';
+        window._snxCtxOpenedAt = Date.now(); // touch guard for the click-outside handler
 
         const conv = _ibAllConvs.find(c => c.otherUid === _ibCtxUid);
         // Update labels
@@ -18254,9 +18287,13 @@ body.arcade-fs-ios body::after { display:none !important; }
             // The other participant's copy is unaffected.
             // When B sends a new message, deleted_{uid} and archived_{uid} are
             // reset to false automatically by the send transaction (_ibSend).
+            // clearedAt_<uid>: every message up to now stays hidden for this
+            // user for good, even after new messages bring the chat back.
             const upd = {};
-            upd[`deleted_${currentUser.uid}`] = true;
-            upd[`archived_${currentUser.uid}`] = true;
+            upd[`deleted_${currentUser.uid}`]   = true;
+            upd[`archived_${currentUser.uid}`]  = true;
+            upd[`clearedAt_${currentUser.uid}`] = Date.now();
+            upd[`unread_${currentUser.uid}`]    = 0;
             await updateDoc(doc(db, 'chats', chId), upd);
             console.log('[SNS-MSG-DELETE] remove-conversation-for-me', { chatId: chId });
             toastNotification('🗑 Conversation removed from your Inbox.');
@@ -18630,6 +18667,7 @@ body.arcade-fs-ios body::after { display:none !important; }
         _ctxMine = isMine;
         _ctxMsg  = msg;
         _ctxChId = chId;
+        window._snxCtxOpenedAt = Date.now();
 
         // Also hide conv context menu if open
         const ccm = document.getElementById('inboxConvCtxMenu');
@@ -18714,11 +18752,13 @@ body.arcade-fs-ios body::after { display:none !important; }
 
     async function _addReaction(idx, emoji) {
         if (_ctxChId === null || !currentUser) return;
+        const ref = _ctxMsg;
         try {
             const snap = await getDoc(doc(db, 'chats', _ctxChId));
             if (!snap.exists()) return;
             const msgs = [...(snap.data().messages || [])];
-            if (!msgs[idx]) return;
+            idx = _ctxLocate(msgs, idx, ref);
+            if (idx < 0) return;
             const reactions = { ...(msgs[idx].reactions || {}) };
             const users = reactions[emoji] ? [...reactions[emoji]] : [];
             const alreadyReacted = users.includes(currentUser.uid);
@@ -18770,8 +18810,9 @@ body.arcade-fs-ios body::after { display:none !important; }
             const snap = await getDoc(doc(db, 'chats', _ctxChId));
             if (!snap.exists()) return;
             const msgs = [...(snap.data().messages || [])];
-            if (!msgs[_ctxIdx]) return;
-            msgs[_ctxIdx] = { ...msgs[_ctxIdx], text: newText.trim(), edited: true };
+            const i = _ctxLocate(msgs, _ctxIdx, _ctxMsg);
+            if (i < 0 || msgs[i].sender !== currentUser.uid) return;
+            msgs[i] = { ...msgs[i], text: newText.trim(), edited: true };
             await updateDoc(doc(db, 'chats', _ctxChId), { messages: msgs });
             toastNotification('✅ Message edited.');
         } catch(e) { toastNotification('Edit failed: ' + e.message); }
@@ -18808,21 +18849,24 @@ body.arcade-fs-ios body::after { display:none !important; }
         if (_ctxChId === null || _ctxIdx === null || !currentUser) return;
         const capturedChId = _ctxChId;
         const capturedIdx  = _ctxIdx;
+        const capturedMsg  = _ctxMsg;
         try {
             await runTransaction(db, async (tx) => {
                 const ref  = doc(db, 'chats', capturedChId);
                 const snap = await tx.get(ref);
                 if (!snap.exists()) throw new Error('conversation-not-found');
                 const msgs = [...(snap.data().messages || [])];
-                if (!msgs[capturedIdx]) throw new Error('message-not-found');
+                const i = _ctxLocate(msgs, capturedIdx, capturedMsg);
+                if (i < 0) throw new Error('message-not-found');
                 // Verify this user is a participant
                 const parts = snap.data().participants || [];
                 if (!parts.includes(currentUser.uid)) throw new Error('not-a-participant');
-                msgs[capturedIdx] = { ...msgs[capturedIdx], [`deletedFor_${currentUser.uid}`]: true };
-                const upd = { messages: msgs, ..._ibLastMsgUpdate(msgs, capturedIdx, currentUser.uid) };
+                msgs[i] = { ...msgs[i], [`deletedFor_${currentUser.uid}`]: true };
+                const upd = { messages: msgs, ..._ibLastMsgUpdate(msgs, i, currentUser.uid) };
                 tx.update(ref, upd);
             });
             console.log('[SNS-MSG-DELETE] delete-for-me', { chatId: capturedChId, msgIdx: capturedIdx });
+            toastNotification('🗑 Message deleted for you.');
         } catch(e) {
             console.error('[SNS-MSG-DELETE][ERROR] delete-for-me', { chatId: capturedChId, msgIdx: capturedIdx, code: e.code, msg: e.message });
             toastNotification("Couldn't delete message. Please try again.");
@@ -18836,6 +18880,7 @@ body.arcade-fs-ios body::after { display:none !important; }
         if (!ok) return;
         const capturedChId = _ctxChId;
         const capturedIdx  = _ctxIdx;
+        const capturedMsg  = _ctxMsg;
         try {
             let otherUid = null;
             await runTransaction(db, async (tx) => {
@@ -18843,22 +18888,23 @@ body.arcade-fs-ios body::after { display:none !important; }
                 const snap = await tx.get(ref);
                 if (!snap.exists()) throw new Error('conversation-not-found');
                 const msgs = [...(snap.data().messages || [])];
-                if (!msgs[capturedIdx]) throw new Error('message-not-found');
+                const i = _ctxLocate(msgs, capturedIdx, capturedMsg);
+                if (i < 0) throw new Error('message-not-found');
                 // Security: only the sender may delete for everyone
-                if (msgs[capturedIdx].sender !== currentUser.uid) throw new Error('not-sender');
+                if (msgs[i].sender !== currentUser.uid) throw new Error('not-sender');
                 const parts = snap.data().participants || [];
                 otherUid = parts.find(p => p !== currentUser.uid) || null;
                 // Tombstone — preserve sender + timestamp, wipe content
-                msgs[capturedIdx] = {
-                    sender:    msgs[capturedIdx].sender,
+                msgs[i] = {
+                    sender:    msgs[i].sender,
                     type:      'deleted',
                     text:      null,
-                    timestamp: msgs[capturedIdx].timestamp,
+                    timestamp: msgs[i].timestamp,
                     deleted:   true,
                     deletedAt: Date.now(),
                     deletedBy: currentUser.uid
                 };
-                const upd = { messages: msgs, ..._ibLastMsgUpdate(msgs, capturedIdx, currentUser.uid) };
+                const upd = { messages: msgs, ..._ibLastMsgUpdate(msgs, i, currentUser.uid) };
                 tx.update(ref, upd);
             });
             console.log('[SNS-MSG-DELETE] delete-for-everyone', { chatId: capturedChId, msgIdx: capturedIdx });
@@ -18897,14 +18943,31 @@ body.arcade-fs-ios body::after { display:none !important; }
         snxOpenReportModal('message', _ctxChId + ':' + _ctxIdx, _ctxMsg.sender || '', 'message: "' + preview + '"');
     };
 
+    // Only hides the menu. It must NOT clear _ctxIdx/_ctxMsg/_ctxChId: every
+    // action calls _ctxHide() first and then reads them — clearing them here
+    // made Delete for Me, Unsend, Edit, Reply, React, Copy and Forward all
+    // silently do nothing. openMsgCtxMenu() overwrites them on the next open.
     function _ctxHide() {
         const menu = document.getElementById('msgCtxMenu');
         if (menu) menu.style.display = 'none';
-        _ctxIdx = null; _ctxMsg = null;
+    }
+
+    // Find the tapped message in a fresh copy of the array. Chats are trimmed
+    // at 1000 messages (oldest dropped), which shifts indexes, so confirm by
+    // sender + timestamp and search if the index no longer matches.
+    function _ctxLocate(msgs, idx, ref) {
+        const same = (m) => m && ref && m.sender === ref.sender && (m.timestamp || 0) === (ref.timestamp || 0);
+        if (!ref) return msgs[idx] ? idx : -1;
+        if (same(msgs[idx])) return idx;
+        for (let i = msgs.length - 1; i >= 0; i--) if (same(msgs[i])) return i;
+        return -1;
     }
 
     // ── Close menu on click outside ───────────────────────────
     document.addEventListener('click', e => {
+        // A long-press on a phone can end with a click on the bubble — don't
+        // let that close the menu that just opened.
+        if (Date.now() - (window._snxCtxOpenedAt || 0) < 600) return;
         const menu = document.getElementById('msgCtxMenu');
         if (menu && menu.style.display !== 'none' && !menu.contains(e.target)) _ctxHide();
         const cmenu = document.getElementById('inboxConvCtxMenu');
@@ -18945,8 +19008,8 @@ body.arcade-fs-ios body::after { display:none !important; }
       // Clear and re-build
       msgBox.innerHTML = '';
 
-      if (!list.length) {
-          // Empty conversation
+      if (!list.some(m => !snxMsgHiddenFor(m, cData, currentUser.uid))) {
+          // Empty conversation (or everything deleted / cleared for this user)
           msgBox.innerHTML = `
               <div class="ipc-modal-empty">
                   <div class="ipc-modal-empty-icon">👋</div>
@@ -18958,8 +19021,8 @@ body.arcade-fs-ios body::after { display:none !important; }
       } else {
           let lastDate = '';
           list.forEach((m, idx) => {
-              // Skip messages soft-deleted for this user only
-              if (m[`deletedFor_${currentUser.uid}`]) return;
+              // Skip messages deleted for this user / cleared with the conversation
+              if (snxMsgHiddenFor(m, cData, currentUser.uid)) return;
 
               const isMine = m.sender === currentUser.uid;
               const isLast = idx === list.length - 1;
@@ -19157,6 +19220,9 @@ body.arcade-fs-ios body::after { display:none !important; }
                   [`unread_${tgtUidSnapshot}`]:  (snap.exists() ? (snap.data()[`unread_${tgtUidSnapshot}`] || 0) : 0) + 1,
                   [`deleted_${tgtUidSnapshot}`]:  false,
                   [`archived_${tgtUidSnapshot}`]: false,
+                  // Sender had deleted this chat → messaging again restores it
+                  ...(snap.exists() && snap.data()[`deleted_${currentUser.uid}`]
+                      ? { [`deleted_${currentUser.uid}`]: false, [`archived_${currentUser.uid}`]: false } : {}),
               };
               tx.set(chatRef, upd, { merge: true });
           });
