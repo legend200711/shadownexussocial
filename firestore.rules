@@ -1908,6 +1908,24 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ── tv_premieres — premieres (SNS-2026-TV-SCHEDULE-001) ──────────────
+    //   One library item on one channel at a fixed time.
+    //   (Separate from the older, unused tv_schedule slots above.)
+    //   READ:  any signed-in user (viewers' players follow the schedule)
+    //   WRITE: Founder only
+    match /tv_premieres/{id} {
+      allow read: if isSignedIn();
+      allow create, update: if isFounderEmail()
+        && request.resource.data.channelId is string
+        && request.resource.data.mediaId is string
+        && request.resource.data.startMs is int
+        && request.resource.data.durationSec is number
+        && request.resource.data.durationSec > 0
+        && request.resource.data.title is string
+        && request.resource.data.title.size() <= 120;
+      allow delete: if isFounderEmail();
+    }
+
     // ── tv_settings — channel settings ───────────────────────────────────
     match /tv_settings/{doc} {
       allow read: if isSignedIn();

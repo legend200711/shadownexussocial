@@ -30,7 +30,7 @@
      CONSTANTS
   ════════════════════════════════════════════════════════════ */
 
-  const BUILD  = 'SNS-2026-TV-MODERATE-001';
+  const BUILD  = 'SNS-2026-TV-SCHEDULE-001';
   const WORKER = 'https://yellow-term-11e6.nthntjrn.workers.dev';
   const LOG    = '[SNX-TV]';
 
@@ -38,6 +38,7 @@
   const COL_CHANNELS     = 'tv_channels';
   const COL_LIBRARY      = 'tv_library';        // central media library
   const COL_CH_ITEMS     = 'tv_channel_items';  // channel ↔ media assignments
+  const COL_SCHEDULE     = 'tv_premieres';       // premieres (fixed-time airings)
   const COL_MEDIA_LEGACY = 'tv_media';          // legacy — read-only for backward compat
 
   /* Media kind → emoji */
@@ -56,6 +57,9 @@
   let _advanceTimer  = null;   // pending setTimeout handle for image/error queue advance
   let _channelsUnsub   = null;
   let _chItemsUnsub    = null;  // assignment listener for active channel
+  let _premUnsub       = null;  // tv_premieres listener for active channel
+  let _premieres       = [];    // [{id, startMs, mediaId, item}] upcoming/on-air, sorted
+  let _premTimer       = null;  // wakes the player at the next premiere boundary
   let _libraryCache    = {};    // mediaId → media doc (avoids redundant reads)
 
   /* HUD / playback state */
@@ -105,7 +109,7 @@
   /** Capture the current media position and write a checkpoint. */
   function _pbCheckpoint() {
     if (!_activeChannel) return;
-    const item = _mediaQueue[_queueIdx];
+    const item = _curItem();
     if (!item) return;
     const mediaEl = item.mediaKind === 'video' ? _getVideoEl() : _getAudioEl();
     if (!mediaEl || !isFinite(mediaEl.currentTime) || mediaEl.currentTime <= 0) return;
@@ -316,10 +320,196 @@
     return { idx: 0, positionSec: 0, slotSec: slots[0] };
   }
 
+  /**
+   * Pure: a new epoch for a channel whose playlist changes from oldQueue to
+   * newQueue, chosen so viewers do not jump:
+   *   - the item on air now keeps playing at the same second, or
+   *   - if that item was removed, the next remaining item starts fresh.
+   * Queues are [{mediaId, mediaKind, duration}] in play order.
+   * Returns null when either queue cannot be timed (unknown durations).
+   */
+  function _epochForEdit(epochMs, oldQueue, newQueue, nowMs) {
+    const t = _bcTimeline(epochMs, oldQueue, nowMs);
+    if (!t || !newQueue || !newQueue.length) return null;
+    const slots = newQueue.map(_itemSlotSec);
+    if (slots.some(x => x === null)) return null;
+    const newIdx = id => newQueue.findIndex(q => q.mediaId === id);
+    const before = i => { let s = 0; for (let k = 0; k < i; k++) s += slots[k]; return s; };
+    let elapsed = 0;
+    const curPos = newIdx(oldQueue[t.idx].mediaId);
+    if (curPos >= 0) {
+      elapsed = before(curPos) + t.positionSec;
+    } else {
+      // first surviving item after the removed one (wrapping round)
+      for (let k = 1; k <= oldQueue.length; k++) {
+        const j = newIdx(oldQueue[(t.idx + k) % oldQueue.length].mediaId);
+        if (j >= 0) { elapsed = before(j); break; }
+      }
+    }
+    return Math.floor(nowMs - elapsed * 1000);
+  }
+
+  /**
+   * Founder: the epoch to save together with an edit of a channel's
+   * playlist (newMediaIds = the full play order after the edit).
+   * null = leave the epoch alone (channel not on the shared clock, or
+   * lengths unknown).
+   */
+  async function _epochKeepingClock(channelId, newMediaIds) {
+    try {
+      const ch = _channels.find(c => c.id === channelId);
+      const epoch = _channelEpoch(ch);
+      if (!epoch) return null;
+      await _syncClock();
+      const snap = await _fsGetDocs(_fsQuery(_fsCollection(COL_CH_ITEMS), _fsWhere('channelId', '==', channelId)));
+      const rows = [];
+      snap.forEach(d => rows.push(d.data()));
+      rows.sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+      const resolve = async id => {
+        let m = _libraryCache[id];
+        if (!m) {
+          try {
+            const d = await _fs().getDoc(_fsDoc(COL_LIBRARY, id));
+            if (d.exists()) { m = { id: d.id, ...d.data() }; _libraryCache[id] = m; }
+          } catch (_) {}
+        }
+        return m ? { mediaId: id, mediaKind: m.mediaKind, duration: m.duration } : null;
+      };
+      const oldQ = [], newQ = [];
+      for (const r of rows) { const q = await resolve(r.mediaId); if (q) oldQ.push(q); }
+      for (const id of newMediaIds) { const q = await resolve(id); if (q) newQ.push(q); }
+      return _epochForEdit(epoch, oldQ, newQ, _serverNow());
+    } catch (e) {
+      console.warn(LOG, 'clock keep failed', e && e.message);
+      return null;
+    }
+  }
+
+  /* ── Premieres (tv_premieres) ────────────────────────────────
+     A premiere plays one library item on a channel at a fixed time for
+     every viewer.  It sits ON TOP of the channel's loop: while it is on
+     air the loop keeps running underneath, and when it ends viewers
+     rejoin the loop wherever it is at that moment.               */
+
+  const PREMIERE_IDX = -1;        // _queueIdx while a premiere is on air
+
+  /** The premiere on air at nowMs, as {item, startMs, endMs}, or null. */
+  function _premiereAt(nowMs) {
+    for (const p of _premieres) {
+      const d = _itemSlotSec(p.item);
+      if (!d) continue;
+      const end = p.startMs + d * 1000;
+      if (nowMs >= p.startMs && nowMs < end) return { item: p.item, startMs: p.startMs, endMs: end, id: p.id };
+    }
+    return null;
+  }
+
+  /** The item the player is on (a premiere or a loop item). */
+  function _curItem() {
+    if (_queueIdx === PREMIERE_IDX) {
+      const p = _premiereAt(_serverNow());
+      return (p && p.item) || _lastPremiereItem;
+    }
+    return _mediaQueue[_queueIdx];
+  }
+  let _lastPremiereItem = null;
+
+  function _subscribePremieres(channelId) {
+    if (_premUnsub) { _premUnsub(); _premUnsub = null; }
+    _premieres = [];
+    _armPremiereTimer();
+    let q;
+    try { q = _fsQuery(_fsCollection(COL_SCHEDULE), _fsWhere('channelId', '==', channelId)); }
+    catch (_) { return; }
+    _premUnsub = _fsOnSnapshot(q, async snap => {
+      const rows = [];
+      snap.forEach(d => { const v = d.data(); if (v.status !== 'cancelled' && Number(v.startMs) > 0 && v.mediaId) rows.push({ id: d.id, ...v }); });
+      const list = [];
+      for (const r of rows) {
+        let m = _libraryCache[r.mediaId];
+        if (!m) {
+          try {
+            const d = await _fs().getDoc(_fsDoc(COL_LIBRARY, r.mediaId));
+            if (d.exists()) { m = { id: d.id, ...d.data() }; _libraryCache[r.mediaId] = m; }
+          } catch (_) {}
+        }
+        if (!m) continue;
+        const item = { ...m, _premiereId: r.id, title: r.title || m.title };
+        const d = _itemSlotSec(item);
+        if (d && Number(r.startMs) + d * 1000 < _serverNow() - 60000) continue;  // long over
+        list.push({ id: r.id, startMs: Number(r.startMs), mediaId: r.mediaId, item });
+      }
+      list.sort((a, b) => a.startMs - b.startMs);
+      if (!_activeChannel || _activeChannel.id !== channelId) return;
+      _premieres = list;
+      _armPremiereTimer();
+      _renderPremiereBanner();
+      // A premiere that is already on air (or one just cancelled) takes effect now
+      if (_playing) _driftCheck();
+      if (_guideOpen) _renderTvGuide();
+    }, err => { console.warn(LOG, 'schedule error', err && err.message); });
+  }
+
+  /** Wake the player exactly when the next premiere starts or ends. */
+  function _armPremiereTimer() {
+    if (_premTimer !== null) { clearTimeout(_premTimer); _premTimer = null; }
+    const now = _serverNow();
+    let next = Infinity;
+    for (const p of _premieres) {
+      const d = _itemSlotSec(p.item);
+      if (p.startMs > now) next = Math.min(next, p.startMs);
+      else if (d && p.startMs + d * 1000 > now) next = Math.min(next, p.startMs + d * 1000);
+    }
+    if (!isFinite(next)) return;
+    const wait = Math.min(next - now + 150, 2147483000);
+    _premTimer = setTimeout(() => {
+      _premTimer = null;
+      if (_playing && !_autoplayBlocked) _driftCheck();
+      _renderPremiereBanner();
+      _armPremiereTimer();
+    }, Math.max(0, wait));
+  }
+
+  /** "Premiere in 12 min" / "🔴 PREMIERE" line on the player. */
+  function _renderPremiereBanner() {
+    const el = _el('snxTvPremiereBanner');
+    if (!el) return;
+    const now = _serverNow();
+    const on = _premiereAt(now);
+    const next = _premieres.find(p => p.startMs > now);
+    if (on) {
+      el.innerHTML = '<span style="color:#ff5a6e;font-weight:800;">🔴 PREMIERE</span> <span>' + _esc(on.item.title || 'Untitled') + '</span>';
+      el.style.display = '';
+    } else if (next && next.startMs - now < 24 * 3600 * 1000) {
+      el.innerHTML = '<span style="color:#ffcf5a;font-weight:800;">⭐ Premiere ' + _esc(_fmtClock(next.startMs)) + '</span> <span>' + _esc(next.item.title || 'Untitled') + '</span>';
+      el.style.display = '';
+    } else {
+      el.style.display = 'none';
+      el.innerHTML = '';
+    }
+  }
+
+  /** Local wall-clock time, e.g. "8:00 PM" (adds the day when not today). */
+  function _fmtClock(ms) {
+    const d = new Date(ms - _clockOffsetMs);   // show in the viewer's own clock
+    const now = new Date();
+    const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (d.toDateString() === now.toDateString()) return time;
+    const tmr = new Date(now.getTime() + 86400000);
+    if (d.toDateString() === tmr.toDateString()) return 'tomorrow ' + time;
+    return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' + time;
+  }
+
   /** Broadcast target for the active channel right now, or null. */
   function _bcTarget() {
     if (!_activeChannel) return null;
-    return _bcTimeline(_channelEpoch(_activeChannel), _mediaQueue, _serverNow());
+    const now = _serverNow();
+    const prem = _premiereAt(now);
+    if (prem) {
+      const slot = _itemSlotSec(prem.item);
+      return { idx: PREMIERE_IDX, positionSec: (now - prem.startMs) / 1000, slotSec: slot, item: prem.item };
+    }
+    return _bcTimeline(_channelEpoch(_activeChannel), _mediaQueue, now);
   }
 
   /** True when the active channel is running on the shared clock. */
@@ -332,7 +522,9 @@
   function _bcApplyTarget(reason) {
     const t = _bcTarget();
     if (!t) return false;
-    const item = _mediaQueue[t.idx];
+    const item = t.idx === PREMIERE_IDX ? t.item : _mediaQueue[t.idx];
+    if (!item) return false;
+    if (t.idx === PREMIERE_IDX) _lastPremiereItem = item;
     _queueIdx = t.idx;
     _restoreSeekMediaId = item.id;
     // Small positions are not worth a seek (avoids a stall at item start)
@@ -355,16 +547,16 @@
     if (!_playing || _autoplayBlocked) return;
     const t = _bcTarget();
     if (!t) return;
-    const cur = _mediaQueue[_queueIdx];
-    const want = _mediaQueue[t.idx];
+    const cur = _curItem();
+    const want = t.idx === PREMIERE_IDX ? t.item : _mediaQueue[t.idx];
     if (!cur || !want) return;
-    if (cur.id !== want.id) {
+    if (cur.id !== want.id || (cur._premiereId || '') !== (want._premiereId || '')) {
       // The schedule moved on (or the Founder re-ordered the channel).
       // Stop the old element first so it cannot keep playing underneath or
       // fire a late 'ended' that would skip the new item.
       _stopPlayback();
       _bcApplyTarget('drift: item changed');
-      _playItem(want);
+      _playItem(_curItem());
       return;
     }
     if (cur.mediaKind === 'image') return;
@@ -728,7 +920,7 @@
     _clearWaiting();
     if (!_playing) {
       // Shared broadcast clock first — every viewer lands on the same moment.
-      if (_bcApplyTarget('join')) { _playItem(_mediaQueue[_queueIdx]); return; }
+      if (_bcApplyTarget('join')) { _playItem(_curItem()); return; }
       // Use _pbTimeline() to compute the station's current position accounting
       // for time that passed while the viewer was away — matching Radio's behaviour.
       const saved = _pbLoad();
@@ -738,9 +930,9 @@
           _queueIdx = result.idx;
           _restoreSeekPending = result.positionSec > 0;
           _restoreSeekTime    = result.positionSec;
-          console.log(LOG, 'timeline restore — item:', _mediaQueue[_queueIdx].title || _mediaQueue[_queueIdx].id,
+          console.log(LOG, 'timeline restore — item:', _curItem().title || _curItem().id,
             'idx:', result.idx, 'pos:', result.positionSec.toFixed(1) + 's');
-          _playItem(_mediaQueue[_queueIdx]);
+          _playItem(_curItem());
           return;
         }
       }
@@ -778,6 +970,7 @@
     if (badge) badge.textContent = ch.name;
 
     _subscribeChannelItems(channelId);
+    _subscribePremieres(channelId);
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -787,7 +980,7 @@
   function _getVideoEl() { return _el('snxTvVideo'); }
   /** True if `el` is the media element the current queue item plays in. */
   function _isCurrentEl(el) {
-    const item = _mediaQueue[_queueIdx];
+    const item = _curItem();
     if (!item || !_playing) return false;
     if (item.mediaKind === 'video') return el === _getVideoEl();
     if (item.mediaKind === 'audio') return el === _getAudioEl();
@@ -931,17 +1124,24 @@
     if (_bcApplyTarget('advance')) {
       // The media element can finish a moment before the clock does (or an
       // item errored).  Never replay the same item — move to the next slot.
-      if (_queueIdx === prevIdx && _mediaQueue.length > 1) {
+      if (_queueIdx === PREMIERE_IDX && prevIdx === PREMIERE_IDX) {
+        // The premiere file ended a moment before its slot: rejoin the loop
+        const lt = _bcTimeline(_channelEpoch(_activeChannel), _mediaQueue, _serverNow());
+        _queueIdx = lt ? lt.idx : 0;
+        _restoreSeekMediaId = lt ? _mediaQueue[lt.idx].id : null;
+        _restoreSeekPending = !!(lt && lt.positionSec > 1);
+        _restoreSeekTime    = lt ? lt.positionSec : 0;
+      } else if (_queueIdx === prevIdx && _mediaQueue.length > 1) {
         _queueIdx = (prevIdx + 1) % _mediaQueue.length;
         _restoreSeekPending = false;
         _restoreSeekTime = 0;
         _restoreSeekMediaId = null;
       }
-      _playItem(_mediaQueue[_queueIdx]);
+      _playItem(_curItem());
       return;
     }
     _queueIdx = (_queueIdx + 1) % _mediaQueue.length;
-    _playItem(_mediaQueue[_queueIdx]);
+    _playItem(_curItem());
   }
 
   function _showWaiting() {
@@ -1263,7 +1463,7 @@
       }
     }
 
-    const item = _mediaQueue[_queueIdx];
+    const item = _curItem();
     if (!item) return;
 
     // Re-play the current item from scratch so src, load, and play all
@@ -1303,6 +1503,8 @@
     if (npChannel && _activeChannel) npChannel.textContent = _activeChannel.name;
     _renderCredit(item);
     _renderReport(item);
+    _renderPremiereBanner();
+    if (_guideOpen) { try { _renderTvGuide(); } catch (_) {} }
     if (npArt) {
       const art = item.artworkUrl || (_activeChannel && _activeChannel.artworkUrl) || '';
       if (art) {
@@ -1417,7 +1619,7 @@
       let nowTitle = ch.description || 'Live';
       let progressHtml = '';
       if (isActive && _mediaQueue.length > 0) {
-        const cur = _mediaQueue[_queueIdx];
+        const cur = _curItem();
         if (cur) {
           nowTitle = cur.title || cur.fileName || 'Now Playing';
           // try to get progress from media element
@@ -1466,7 +1668,34 @@
     }
 
     const now = Date.now();
-    const curItem = _mediaQueue[_queueIdx];
+    const curItem = _curItem();
+    // Clock times from the shared broadcast clock (loop items)
+    const loopT = _bcTimeline(_channelEpoch(_activeChannel), _mediaQueue, _serverNow());
+    const startAt = {};   // queue idx → server ms when it next starts
+    if (loopT) {
+      let t = _serverNow() + (loopT.slotSec - loopT.positionSec) * 1000;
+      for (let k = 1; k < _mediaQueue.length; k++) {
+        const i = (loopT.idx + k) % _mediaQueue.length;
+        startAt[i] = t;
+        t += (_itemSlotSec(_mediaQueue[i]) || 0) * 1000;
+      }
+    }
+    const onPrem = _premiereAt(_serverNow());
+    const premRows = _premieres.filter(p => p.startMs > _serverNow() || (onPrem && onPrem.id === p.id)).slice(0, 5).map(p => {
+      const live = onPrem && onPrem.id === p.id;
+      const d = _itemSlotSec(p.item);
+      return '<div class="snx-tv-guide-row' + (live ? ' current' : '') + '">' +
+        '<div class="snx-tv-guide-row-art">⭐</div>' +
+        '<div class="snx-tv-guide-row-info">' +
+          '<div class="snx-tv-guide-row-title">' + _esc(p.item.title || 'Untitled') + '</div>' +
+          '<div class="snx-tv-guide-row-sub">Premiere' + (p.item.artist ? ' · ' + _esc(p.item.artist) : '') + '</div>' +
+        '</div>' +
+        '<div class="snx-tv-guide-row-meta">' +
+          '<span class="snx-tv-guide-time' + (live ? ' now' : '') + '">' + (live ? 'Now' : _esc(_fmtClock(p.startMs))) + '</span>' +
+          (d ? '<span class="snx-tv-guide-dur">' + _fmtTime(d) + '</span>' : '') +
+        '</div>' +
+      '</div>';
+    }).join('');
 
     // Build time-based schedule from active media element position
     let startTimeSec = 0;
@@ -1478,7 +1707,7 @@
     }
 
     const rows = _mediaQueue.map((item, idx) => {
-      const isCurrent = idx === _queueIdx;
+      const isCurrent = idx === _queueIdx && !onPrem;
       const dur        = (item.duration && isFinite(item.duration)) ? item.duration : null;
       const durStr     = dur ? _fmtTime(dur) : '';
 
@@ -1491,6 +1720,7 @@
         // (simplified — just show "Next" for first item after current)
         timeLabel = idx === (_queueIdx + 1) % _mediaQueue.length ? 'Next' : 'Up next';
       }
+      if (!isCurrent && startAt[idx]) timeLabel = _fmtClock(startAt[idx]);
 
       let progressHtml = '';
       if (isCurrent) {
@@ -1525,6 +1755,8 @@
         '<span class="snx-tv-guide-ch-name">' + _esc(_activeChannel.name) + '</span>' +
         (_playState === 'playing' ? '<span class="snx-tv-guide-live"><span class="snx-tv-onair-dot"></span>ON AIR</span>' : '') +
       '</div>' +
+      (premRows ? '<div class="snx-tv-guide-rows">' + premRows + '</div>' +
+        '<div style="font-size:11px;font-weight:800;color:#5a8aaa;letter-spacing:.06em;margin:10px 0 4px;">ON THE LOOP</div>' : '') +
       '<div class="snx-tv-guide-rows">' + rows + '</div>';
   }
 
@@ -1553,7 +1785,7 @@
       let nowMeta = ch.description || '';
       let progressHtml = '';
       if (isActive && _mediaQueue.length > 0) {
-        const cur = _mediaQueue[_queueIdx];
+        const cur = _curItem();
         if (cur) {
           nowMeta = cur.title || cur.fileName || ch.description || '';
           const mediaEl = cur.mediaKind === 'video' ? _el('snxTvVideo') : _el('snxTvAudio');
@@ -1601,7 +1833,7 @@
     const pv = _el('snxTvPlayerView');
     if (hv) hv.style.display = '';
     if (pv) pv.style.display = 'none';
-    _updateHomeHero(_mediaQueue[_queueIdx] || null);
+    _updateHomeHero(_curItem() || null);
     _renderHomeChannels();
   }
 
@@ -1713,6 +1945,7 @@
     if (tab === 'channels') _renderStudioChannelList();
     if (tab === 'channel-content') _renderChContentChannelPicker();
     if (tab === 'submissions' && global.SNXTvReview) global.SNXTvReview.mount(_el('snxTvReviewRoot'));
+    if (tab === 'schedule' && global.SNXTvSchedule) global.SNXTvSchedule.mount(_el('snxTvScheduleRoot'));
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -2012,18 +2245,34 @@
         });
         // Build set of already-assigned mediaIds for duplicate check
         const assignedSet = new Set();
-        snap.forEach(d => assignedSet.add(d.data().mediaId));
+        const playOrder = [];
+        snap.forEach(d => { assignedSet.add(d.data().mediaId); playOrder.push(d.data()); });
+        playOrder.sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+        const newIds = playOrder.map(x => x.mediaId);
 
+        const toAdd = [];
         for (const mediaId of mediaIds) {
           if (assignedSet.has(mediaId)) { dupes++; continue; }
-          maxOrder++;
-          await _fsAddDoc(_fsCollection(COL_CH_ITEMS), {
-            channelId,
-            mediaId,
-            order:    maxOrder,
-            addedAt:  Date.now(),
-          });
-          added++;
+          assignedSet.add(mediaId);
+          toAdd.push(mediaId);
+          newIds.push(mediaId);
+        }
+        if (toAdd.length) {
+          // Appending lengthens the loop — keep what viewers see right now
+          const epoch = await _epochKeepingClock(channelId, newIds);
+          const batch = _fs().writeBatch(_fs().db);
+          for (const mediaId of toAdd) {
+            maxOrder++;
+            batch.set(_fs().doc(_fsCollection(COL_CH_ITEMS)), {
+              channelId,
+              mediaId,
+              order:    maxOrder,
+              addedAt:  Date.now(),
+            });
+          }
+          if (epoch) batch.update(_fsDoc(COL_CHANNELS, channelId), { epochMs: epoch });
+          await batch.commit();
+          added += toAdd.length;
         }
       } catch (e) {
         console.warn(LOG, 'assign error', e);
@@ -2596,10 +2845,17 @@
     const b = _chContentItems[idxB];
     const orderA = a.order;
     const orderB = b.order;
-    Promise.all([
-      _fsUpdateDoc(_fsDoc(COL_CH_ITEMS, a._assignId), { order: orderB }),
-      _fsUpdateDoc(_fsDoc(COL_CH_ITEMS, b._assignId), { order: orderA }),
-    ]).catch(e => console.warn(LOG, 'reorder error', e));
+    const channelId = _studioChannel && _studioChannel.id;
+    const ids = _chContentItems.map(x => x.mediaId);
+    ids[idxA] = b.mediaId; ids[idxB] = a.mediaId;
+    (async () => {
+      const epoch = channelId ? await _epochKeepingClock(channelId, ids) : null;
+      const batch = _fs().writeBatch(_fs().db);
+      batch.update(_fsDoc(COL_CH_ITEMS, a._assignId), { order: orderB });
+      batch.update(_fsDoc(COL_CH_ITEMS, b._assignId), { order: orderA });
+      if (epoch) batch.update(_fsDoc(COL_CHANNELS, channelId), { epochMs: epoch });
+      await batch.commit();
+    })().catch(e => console.warn(LOG, 'reorder error', e));
   }
 
   /* Remove from channel (does NOT delete from library) */
@@ -2610,7 +2866,15 @@
     // Direct remove — no native confirm() needed since the Remove button is a
     // deliberate action inside the content editor and the operation is reversible
     // (the founder can re-add the item from the library).
-    _fsDeleteDoc(_fsDoc(COL_CH_ITEMS, assignId))
+    const channelId = _studioChannel && _studioChannel.id;
+    const ids = _chContentItems.filter(x => x._assignId !== assignId).map(x => x.mediaId);
+    (async () => {
+      const epoch = channelId ? await _epochKeepingClock(channelId, ids) : null;
+      const batch = _fs().writeBatch(_fs().db);
+      batch.delete(_fsDoc(COL_CH_ITEMS, assignId));
+      if (epoch) batch.update(_fsDoc(COL_CHANNELS, channelId), { epochMs: epoch });
+      await batch.commit();
+    })()
       .then(() => {
         _showStatus('snxTvChContentStatus', '✓ "' + name + '" removed from channel.', 'ok');
       })
@@ -2696,24 +2960,30 @@
       let added = 0;
       const alreadySet = new Set(_chContentItems.map(i => i.mediaId));
 
-      for (const mediaId of checked) {
-        if (alreadySet.has(mediaId)) continue;
-        maxOrder++;
-        try {
-          await _fsAddDoc(_fsCollection(COL_CH_ITEMS), {
-            channelId,
-            mediaId,
-            order:   maxOrder,
-            addedAt: Date.now(),
-          });
-          alreadySet.add(mediaId);
-          added++;
-        } catch (e) {
-          console.warn(LOG, 'lib picker add error', e);
-          if (statusEl) { statusEl.textContent = '✗ Error: ' + (e && e.message ? e.message : String(e)); statusEl.style.color = '#ff6655'; }
-          confirmBtn.disabled = false;
-          return;
+      const toAdd = checked.filter(id => !alreadySet.has(id));
+      try {
+        if (toAdd.length) {
+          const newIds = _chContentItems.map(i => i.mediaId).concat(toAdd);
+          const epoch = await _epochKeepingClock(channelId, newIds);
+          const batch = _fs().writeBatch(_fs().db);
+          for (const mediaId of toAdd) {
+            maxOrder++;
+            batch.set(_fs().doc(_fsCollection(COL_CH_ITEMS)), {
+              channelId,
+              mediaId,
+              order:   maxOrder,
+              addedAt: Date.now(),
+            });
+          }
+          if (epoch) batch.update(_fsDoc(COL_CHANNELS, channelId), { epochMs: epoch });
+          await batch.commit();
+          added = toAdd.length;
         }
+      } catch (e) {
+        console.warn(LOG, 'lib picker add error', e);
+        if (statusEl) { statusEl.textContent = '✗ Error: ' + (e && e.message ? e.message : String(e)); statusEl.style.color = '#ff6655'; }
+        confirmBtn.disabled = false;
+        return;
       }
 
       if (statusEl) { statusEl.textContent = '✓ Added ' + added + ' item' + (added !== 1 ? 's' : '') + ' to channel.'; statusEl.style.color = '#44dd88'; }
@@ -2838,6 +3108,7 @@
           '<div class="snx-tv-np-info">',
             '<div class="snx-tv-np-title" id="snxTvNpTitle">Loading…</div>',
             '<div class="snx-tv-np-sub"   id="snxTvNpSub"></div>',
+            '<div id="snxTvPremiereBanner" style="display:none;margin-top:4px;font-size:12px;color:#e6f5ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>',
             '<button type="button" class="snx-tv-np-credit" id="snxTvNpCredit" style="display:none;align-items:center;gap:6px;margin-top:4px;padding:3px 10px 3px 3px;border-radius:999px;border:1px solid rgba(0,174,239,.35);background:rgba(0,174,239,.08);color:#8fd8ff;font-size:12px;font-weight:700;cursor:pointer;max-width:100%;"></button>',
           '</div>',
           '<div class="snx-tv-np-channel" id="snxTvNpChannel"></div>',
@@ -2881,6 +3152,7 @@
           '<button class="snx-tv-studio-tab" data-tab="channel-content" onclick="window.SNXTv.switchStudioTab(\'channel-content\')">📋 Channel Content</button>',
           '<button class="snx-tv-studio-tab" data-tab="channels" onclick="window.SNXTv.switchStudioTab(\'channels\')">📺 Channels</button>',
           '<button class="snx-tv-studio-tab" data-tab="submissions" onclick="window.SNXTv.switchStudioTab(\'submissions\')">📥 Submissions <span id="snxTvReviewBadge" style="display:none;background:#ff4d6d;color:#fff;border-radius:9px;padding:1px 7px;font-size:11px;margin-left:4px;"></span></button>',
+          '<button class="snx-tv-studio-tab" data-tab="schedule" onclick="window.SNXTv.switchStudioTab(\'schedule\')">🗓 Schedule</button>',
         '</div>',
 
         /* ══ MEDIA LIBRARY PANE ══ */
@@ -2955,6 +3227,11 @@
         /* ══ SUBMISSIONS (Founder Approval Studio — snx-tv-review.js) ══ */
         '<div class="snx-tv-studio-pane" data-pane="submissions">',
           '<div id="snxTvReviewRoot"><div style="color:#4a7a9a;font-size:13px;">Loading…</div></div>',
+        '</div>',
+
+        /* ══ SCHEDULE (premieres — snx-tv-schedule.js) ══ */
+        '<div class="snx-tv-studio-pane" data-pane="schedule">',
+          '<div id="snxTvScheduleRoot"><div style="color:#4a7a9a;font-size:13px;">Loading…</div></div>',
         '</div>',
 
       '</div>', /* end studio panel */
@@ -3047,7 +3324,7 @@
       el.addEventListener('loadedmetadata', () => {
         // Duration is now known — update HUD immediately
         _tickHud(el);
-        const curItem = _mediaQueue[_queueIdx];
+        const curItem = _curItem();
         const curIsEl = !!curItem && ((curItem.mediaKind === 'video')
           ? el === _getVideoEl()
           : el === _getAudioEl());
@@ -3209,7 +3486,7 @@
     if (!_activeChannel || _mediaQueue.length === 0) return;
     if (_playing) return; // already playing — nothing to do
 
-    if (_bcApplyTarget('rejoin')) { _playItem(_mediaQueue[_queueIdx]); return; }
+    if (_bcApplyTarget('rejoin')) { _playItem(_curItem()); return; }
 
     const saved  = _pbLoad();
     let   target = null;
@@ -3222,7 +3499,7 @@
       _queueIdx = target.idx;
       _restoreSeekPending = target.positionSec > 0;
       _restoreSeekTime    = target.positionSec;
-      console.log(LOG, 'joinTimeline — item:', _mediaQueue[_queueIdx].title || _mediaQueue[_queueIdx].id,
+      console.log(LOG, 'joinTimeline — item:', _curItem().title || _curItem().id,
         'idx:', target.idx, 'pos:', target.positionSec.toFixed(1) + 's');
     } else {
       // No valid checkpoint — start from index 0
@@ -3232,7 +3509,7 @@
       console.log(LOG, 'joinTimeline — no checkpoint, starting from idx 0');
     }
 
-    _playItem(_mediaQueue[_queueIdx]);
+    _playItem(_curItem());
   }
 
   function _pageLeave() {
@@ -3250,6 +3527,8 @@
     _stopPlayback();
     if (_channelsUnsub)   { _channelsUnsub();   _channelsUnsub   = null; }
     if (_chItemsUnsub)    { _chItemsUnsub();    _chItemsUnsub    = null; }
+    if (_premUnsub)       { _premUnsub();       _premUnsub       = null; }
+    if (_premTimer !== null) { clearTimeout(_premTimer); _premTimer = null; }
     if (_libraryUnsub)    { _libraryUnsub();    _libraryUnsub    = null; }
     if (_chContentUnsub)  { _chContentUnsub();  _chContentUnsub  = null; }
     if (_allChItemsUnsub) { _allChItemsUnsub(); _allChItemsUnsub = null; }
@@ -3288,6 +3567,11 @@
     watchChannel:   _watchChannel,
     openChannel:    _openChannel,
     openCreator:    _openCreator,
+    /* Scheduling helpers (used by snx-tv-schedule.js) */
+    _epochForEdit,
+    _fmtClock,
+    getChannels:    () => _channels.slice(),
+    getLibrary:     () => _libraryAll.slice(),
     showHomeView:   _showHomeView,
     showPlayerView: _showPlayerView,
     toggleGuide:    _toggleGuide,
@@ -3402,9 +3686,9 @@
         autoplayBlocked: _autoplayBlocked,
         queueLength:    _mediaQueue.length,
         queueIdx:       _queueIdx,
-        currentItem:    _mediaQueue[_queueIdx]
-          ? { title: _mediaQueue[_queueIdx].title, mediaKind: _mediaQueue[_queueIdx].mediaKind,
-              url: redactUrl(_mediaQueue[_queueIdx].url) }
+        currentItem:    _curItem()
+          ? { title: _curItem().title, mediaKind: _curItem().mediaKind,
+              url: redactUrl(_curItem().url) }
           : null,
         activeChannel:  _activeChannel ? { id: _activeChannel.id, name: _activeChannel.name } : null,
         timeline: {
