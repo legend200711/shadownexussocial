@@ -1291,7 +1291,8 @@ input:focus, textarea:focus, select:focus {
 .snx-upload-clear:hover { background:rgba(255,51,102,0.1); }
 
 /* Long-press opens our own menu — stop iOS's callout / text selection from covering it */
-.ipc-modal-bubble { -webkit-touch-callout: none; }
+.ipc-modal-bubble { -webkit-touch-callout: none; cursor: pointer; }
+@media (hover: none) { .ipc-modal-bubble { -webkit-user-select: none; user-select: none; } }
 .inbox-conv-item  { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 /* ── Message context menu ── */.msg-ctx-menu {
     position:fixed; z-index:9000;
@@ -12367,6 +12368,7 @@ body.arcade-fs-ios body::after { display:none !important; }
 
   // ── Founder account — only this email ever receives the Founder role ──
   const FOUNDER_EMAIL = 'christijerina46@gmail.com';
+  window.SNX_FOUNDER_EMAIL = FOUNDER_EMAIL; // for classic scripts (e.g. _showRolePanels)
 
   document.getElementById("btnRegister").onclick = async () => {
       const email = document.getElementById("userEmail").value.trim();
@@ -15832,6 +15834,7 @@ body.arcade-fs-ios body::after { display:none !important; }
 
   function updateFriendBadges(count) {
       const b = document.getElementById("sidebarFriendBadge");
+      if (!b) return; // badge not in this layout
       if(count>0){b.textContent=count>99?'99+':count;b.classList.add('visible');}else b.classList.remove('visible');
   }
 
@@ -17855,6 +17858,12 @@ body.arcade-fs-ios body::after { display:none !important; }
                     if (typeof openMsgCtxMenu === 'function') openMsgCtxMenu(idx, isMine, m, x, y, _ibActiveChId);
                 };
                 bub.addEventListener('contextmenu', _openCtx);
+                // Plain tap/click also opens the menu — long-press is easy to miss
+                // and on iPhone Safari it often starts a text selection instead.
+                bub.addEventListener('click', e => {
+                    if (e.target.closest('img,video,audio,a,button,input')) return;
+                    _openCtx(e);
+                });
                 bub.addEventListener('touchstart', e => { _pressTimer = setTimeout(() => _openCtx(e), 500); }, { passive: true });
                 bub.addEventListener('touchend',  () => clearTimeout(_pressTimer));
                 bub.addEventListener('touchmove', () => clearTimeout(_pressTimer));
@@ -17941,13 +17950,18 @@ body.arcade-fs-ios body::after { display:none !important; }
         // Mark as read: zero out our unread counter and record that we've read the conversation.
         // readBy_<uid> is the canonical per-user read flag introduced in SNS-2026-INBOX-001.
         // readReceipt (legacy boolean) is kept in sync for backward compatibility.
-        if (list.length > 0) {
+        // Only write when something actually changes: an unconditional write on
+        // every render re-triggers this listener and rebuilds every bubble
+        // mid-tap, which made long-press / right-click on messages unreliable.
+        if (list.length > 0 && (cData.readReceipt !== true
+                || cData[`readBy_${currentUser.uid}`] !== true
+                || (cData[`unread_${currentUser.uid}`] || 0) !== 0)) {
             const upd = {
                 readReceipt: true,
                 [`readBy_${currentUser.uid}`]: true,
                 [`unread_${currentUser.uid}`]: 0
             };
-            try { updateDoc(doc(db, 'chats', _ibActiveChId), upd); } catch(_) {}
+            try { updateDoc(doc(db, 'chats', _ibActiveChId), upd).catch(() => {}); } catch(_) {}
         }
     }
 
@@ -19065,6 +19079,12 @@ body.arcade-fs-ios body::after { display:none !important; }
                   openMsgCtxMenu(idx, isMine, m, x, y, _m_chId);
               };
               bub.addEventListener('contextmenu', _iOpenCtx);
+              // Plain tap/click also opens the menu — long-press is easy to miss
+              // and on iPhone Safari it often starts a text selection instead.
+              bub.addEventListener('click', e => {
+                  if (e.target.closest('img,video,audio,a,button,input')) return;
+                  _iOpenCtx(e);
+              });
               bub.addEventListener('touchstart', (e) => { _ipressTimer = setTimeout(() => _iOpenCtx(e), 500); }, { passive: true });
               bub.addEventListener('touchend',  () => clearTimeout(_ipressTimer));
               bub.addEventListener('touchmove', () => clearTimeout(_ipressTimer));
@@ -19131,13 +19151,18 @@ body.arcade-fs-ios body::after { display:none !important; }
       // Mark as read: clear our unread counter and record we have read.
       // readBy_<uid> is the per-user canonical flag (SNS-2026-INBOX-001).
       // readReceipt (legacy boolean) kept in sync for backward compatibility.
-      if (list.length > 0) {
+      // Only write when something actually changes: an unconditional write on
+      // every render re-triggers this listener and rebuilds every bubble
+      // mid-tap, which made long-press / right-click on messages unreliable.
+      if (list.length > 0 && (cData.readReceipt !== true
+              || cData[`readBy_${currentUser.uid}`] !== true
+              || (cData[`unread_${currentUser.uid}`] || 0) !== 0)) {
           const upd = {
               readReceipt: true,
               [`readBy_${currentUser.uid}`]: true,
               [`unread_${currentUser.uid}`]: 0
           };
-          try { updateDoc(doc(db, 'chats', _m_chId), upd); } catch(_) {}
+          try { updateDoc(doc(db, 'chats', _m_chId), upd).catch(() => {}); } catch(_) {}
       }
   }
 
@@ -23552,7 +23577,10 @@ window._showRolePanels = function() {
     // lag behind (window._snxRole may still be 'member' during the async Firestore
     // role fetch, but the email is always available instantly).
     const _curEmail = ((window._snxCurrentUser && window._snxCurrentUser.email) || '').trim().toLowerCase();
-    const isFndr  = role === 'founder' || _curEmail === FOUNDER_EMAIL.toLowerCase();
+    // FOUNDER_EMAIL is a const inside the main module and is NOT visible here —
+    // referencing it threw a ReferenceError on every login.
+    const _fEmail = (window.SNX_FOUNDER_EMAIL || '').toLowerCase();
+    const isFndr  = role === 'founder' || (!!_fEmail && _curEmail === _fEmail);
 
     // Sidebar nav buttons
     const navMod        = document.getElementById('navMod');
