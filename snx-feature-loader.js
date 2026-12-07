@@ -138,11 +138,11 @@
     // Both load only when the user navigates to tvPage.
     tv: {
       label: 'TV',
-      css:  ['snx-tv.css?v=SNS-2026-TV-CREDIT-001'],
+      css:  ['snx-tv.css?v=SNS-2026-TV-MODERATE-001'],
       scripts: [
-        'snx-tv.js?v=SNS-2026-TV-CREDIT-001',
-        'snx-tv-submit.js?v=SNS-2026-TV-SUBMIT-001',
-        'snx-tv-review.js?v=SNS-2026-TV-REVIEW-001'
+        'snx-tv.js?v=SNS-2026-TV-MODERATE-001',
+        'snx-tv-submit.js?v=SNS-2026-TV-MODERATE-001',
+        'snx-tv-review.js?v=SNS-2026-TV-MODERATE-001'
       ],
       esModules: [],
       init: null  // SNXTv.pageOpen() is called by navTo() after the feature loads

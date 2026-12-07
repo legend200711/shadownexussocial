@@ -1810,11 +1810,32 @@ service cloud.firestore {
     //           and size / channel must match the submission type:
     //             clip  — video ≤ 500 MB     video — video ≤ 2 GB
     //             song  — audio ≤ 200 MB, Shadow Music TV only
+    //           Members (not the Founder) must not be suspended and must
+    //           bump /tv_submit_quota/{uid} in the SAME batch: at most 5
+    //           submissions per UTC day.
     //   READ:   the submitter (their own) or the Founder
-    //   UPDATE: Founder only (approve / reject / notes)
+    //   UPDATE: Founder only (approve / reject / take off air / notes)
     //   DELETE: Founder, or the submitter while it is still pending (withdraw)
     function tvSubChannels() {
       return ['nexus-live', 'music', 'funny', 'gaming', 'creator'];
+    }
+    function tvToday() {
+      return int(request.time.toMillis() / 86400000);
+    }
+    // The member's daily counter, as it will be after this batch, was
+    // bumped by exactly one for today and is within the limit.
+    function tvQuotaBumped() {
+      let path = /databases/$(database)/documents/tv_submit_quota/$(request.auth.uid);
+      let after = getAfter(path).data;
+      let beforeCount = exists(path) && get(path).data.day == tvToday()
+                          ? get(path).data.count : 0;
+      return after.day == tvToday()
+          && after.count == beforeCount + 1
+          && after.count <= 5;
+    }
+    function tvNotSuspended() {
+      let u = /databases/$(database)/documents/users/$(request.auth.uid);
+      return !exists(u) || get(u).data.get('suspended', false) != true;
     }
     function tvSubShapeOk(d) {
       return (d.kind == 'clip'  && d.mediaKind == 'video' && d.fileSize <= 500 * 1024 * 1024)
@@ -1855,7 +1876,8 @@ service cloud.firestore {
         && request.resource.data.key is string
         && request.resource.data.key.matches('submissions/' + request.auth.uid + '/[A-Za-z0-9_.-]+')
         && request.resource.data.url == 'https://yellow-term-11e6.nthntjrn.workers.dev/' + request.resource.data.key
-        && tvSubShapeOk(request.resource.data);
+        && tvSubShapeOk(request.resource.data)
+        && (isFounderEmail() || (tvNotSuspended() && tvQuotaBumped()));
       allow read: if isFounderEmail()
         || (isSignedIn() && resource.data.submitterUid == request.auth.uid);
       allow update: if isFounderEmail();
@@ -1863,6 +1885,27 @@ service cloud.firestore {
         || (isSignedIn()
             && resource.data.submitterUid == request.auth.uid
             && resource.data.status == 'pending');
+    }
+
+    // ── tv_submit_quota — daily submission counter (SNS-2026-TV-MODERATE-001)
+    //   { day: UTC day number, count: submissions that day }
+    //   Written by the member together with each submission; it can only
+    //   move forward by one per day (or reset to 1 on a new day), never
+    //   above 5, and can never be deleted.
+    match /tv_submit_quota/{uid} {
+      allow read: if isFounderEmail()
+        || (isSignedIn() && request.auth.uid == uid);
+      allow create: if isSignedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['day', 'count'])
+        && request.resource.data.day == tvToday()
+        && request.resource.data.count == 1;
+      allow update: if isSignedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['day', 'count'])
+        && request.resource.data.day == tvToday()
+        && request.resource.data.count <= 5
+        && ((resource.data.day == tvToday() && request.resource.data.count == resource.data.count + 1)
+            || (resource.data.day != tvToday() && request.resource.data.count == 1));
+      allow delete: if false;
     }
 
     // ── tv_settings — channel settings ───────────────────────────────────

@@ -1,6 +1,6 @@
 /**
  * snx-tv-review.js — Shadow Nexus TV · Founder Approval Studio
- * Build: SNS-2026-TV-REVIEW-001
+ * Build: SNS-2026-TV-MODERATE-001
  *
  * The private review queue for member submissions (tv_submissions).
  * Lives in TV Studio → "📥 Submissions" and is used only by the Founder.
@@ -12,6 +12,15 @@
  *             then a notification to the member.
  *   Decline → submission → status 'rejected' with a note, then a
  *             notification to the member.
+ *
+ *   Take off air (approved content, or anything viewers reported) →
+ *             removes it from every channel without making viewers
+ *             jump, marks the submission 'removed', resolves its reports
+ *             and tells the creator.
+ *   Delete file → removes a declined / removed submission's file from
+ *             storage (Founder-only worker endpoint).
+ *   🚩 Reports → viewer reports with type 'tv' (from the 🚩 button on the
+ *             TV player); take the content off air or dismiss the report.
  *
  * Only an approval puts content into a broadcast playlist.  Firestore rules
  * make tv_library / tv_channel_items / tv_submissions updates Founder-only,
@@ -30,12 +39,13 @@
 
 (function (global) {
 
-  const VERSION      = 'SNS-2026-TV-REVIEW-001';
+  const VERSION      = 'SNS-2026-TV-MODERATE-001';
   const WORKER       = 'https://yellow-term-11e6.nthntjrn.workers.dev';
   const COL_SUBS     = 'tv_submissions';
   const COL_LIBRARY  = 'tv_library';
   const COL_CH_ITEMS = 'tv_channel_items';
   const COL_CHANNELS = 'tv_channels';
+  const COL_REPORTS  = 'reports';
   const LOG          = '[SNX-TV-REVIEW]';
 
   const KIND_LABEL = { clip: '😂 Funny clip', video: '🎬 Video', song: '🎵 Song' };
@@ -57,6 +67,9 @@
   let _channels  = [];        // [{id,name}] from tv_channels
   let _open      = {};        // subId → 'approve' | 'reject' | 'preview'
   let _busy      = {};        // subId → true while writing
+  let _reports   = [];        // open TV reports
+  let _unsubRep  = null;
+  let _libInfo   = {};        // mediaId → tv_library doc (for reports on non-submission media)
 
   /* ── helpers ─────────────────────────────────────────────── */
 
@@ -109,32 +122,55 @@
     });
   }
 
+  /** Seconds a queue entry takes on the broadcast clock (images: 10 s). */
+  function _slot(q) { return q.mediaKind === 'image' ? 10 : Number(q.duration); }
+
+  /** Channel items (sorted) → [{mediaId, mediaKind, duration}] (missing library docs skipped, like the player). */
+  async function _queueFor(fs, db, itemDocs) {
+    const items = itemDocs.slice().sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+    const queue = [];
+    for (const it of items) {
+      const m = await fs.getDoc(fs.doc(db, COL_LIBRARY, it.mediaId));
+      if (!m.exists()) continue;
+      const d = m.data();
+      queue.push({ mediaId: it.mediaId, mediaKind: d.mediaKind, duration: d.duration });
+    }
+    return queue;
+  }
+
   /**
-   * Appending an item makes the channel's loop longer, which would make every
-   * viewer jump.  Return a new epoch that keeps the CURRENT moment exactly
-   * where it is (the new item simply plays later), or null if the channel
-   * is not on the shared clock yet.
+   * Changing a channel's playlist changes its loop length, which would make
+   * every viewer jump.  Return a new epoch that keeps the CURRENT moment:
+   *   - appending (removeIds empty, appended later): same item, same second
+   *   - removing: if the current item stays, same item, same second;
+   *               if the current item is the one removed, the next
+   *               remaining item starts from its beginning.
+   * Returns null if the channel is not on the shared clock or nothing is left.
    */
-  async function _epochKeepingNow(fs, db, channelId, itemDocs) {
+  async function _epochKeepingNow(fs, db, channelId, itemDocs, removeIds) {
     try {
       const tv = global.SNXTv;
       if (!tv || typeof tv._bcTimeline !== 'function') return null;
       const chSnap = await fs.getDoc(fs.doc(db, COL_CHANNELS, channelId));
       const epoch = chSnap.exists() ? Number(chSnap.data().epochMs) : 0;
       if (!(epoch > 0)) return null;
-      const items = itemDocs.slice().sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
-      const queue = [];
-      for (const it of items) {
-        const m = await fs.getDoc(fs.doc(db, COL_LIBRARY, it.mediaId));
-        if (!m.exists()) continue;           // the player skips missing docs too
-        const d = m.data();
-        queue.push({ mediaKind: d.mediaKind, duration: d.duration });
-      }
+      const queue = await _queueFor(fs, db, itemDocs);
       const now = typeof tv._serverNow === 'function' ? tv._serverNow() : Date.now();
       const t = tv._bcTimeline(epoch, queue, now);
       if (!t) return null;
-      let elapsed = t.positionSec;
-      for (let i = 0; i < t.idx; i++) elapsed += queue[i].mediaKind === 'image' ? 10 : Number(queue[i].duration);
+      const gone = new Set(removeIds || []);
+      const keepIdx = [];
+      queue.forEach((q, i) => { if (!gone.has(q.mediaId)) keepIdx.push(i); });
+      if (!keepIdx.length) return null;
+      let elapsed = 0;
+      if (!gone.has(queue[t.idx].mediaId)) {
+        for (const i of keepIdx) { if (i >= t.idx) break; elapsed += _slot(queue[i]); }
+        elapsed += t.positionSec;
+      } else {
+        // Start of the next remaining item (wrapping to the first)
+        const next = keepIdx.find(i => i > t.idx);
+        if (next !== undefined) for (const i of keepIdx) { if (i >= next) break; elapsed += _slot(queue[i]); }
+      }
       return Math.floor(now - elapsed * 1000);
     } catch (e) {
       console.warn(LOG, 'clock keep failed', e && e.message);
@@ -162,6 +198,39 @@
     });
   }
 
+  /** Open viewer reports about TV content (type 'tv', target = tv_library id). */
+  function _subscribeReports() {
+    if (_unsubRep || !_isFounder()) return;
+    const { collection, query, where, limit, onSnapshot } = _fs();
+    if (!onSnapshot || !where) return;
+    const q = query(collection(_db(), COL_REPORTS), where('type', '==', 'tv'), limit(300));
+    _unsubRep = onSnapshot(q, snap => {
+      const rows = [];
+      snap.forEach(d => { const v = d.data(); if ((v.status || 'open') === 'open') rows.push({ id: d.id, ...v }); });
+      rows.sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0));
+      _reports = rows;
+      _loadLibInfo();
+      _renderBadge();
+      _render();
+    }, err => { console.warn(LOG, 'reports error', err && err.message); });
+  }
+
+  /** Fetch titles for reported media that is not a member submission. */
+  async function _loadLibInfo() {
+    const fs = _fs();
+    const want = [...new Set(_reports.map(r => r.target))].filter(id => id && !_libInfo[id] && !_subForLib(id));
+    if (!want.length) return;
+    for (const id of want) {
+      try {
+        const d = await fs.getDoc(fs.doc(_db(), COL_LIBRARY, id));
+        _libInfo[id] = d.exists() ? { id, ...d.data() } : { id, missing: true };
+      } catch (_) { _libInfo[id] = { id, missing: true }; }
+    }
+    _render();
+  }
+
+  function _subForLib(libId) { return _subs.find(s => s.libraryId && s.libraryId === libId) || null; }
+
   async function _loadChannels() {
     try {
       const { collection, getDocs } = _fs();
@@ -176,7 +245,7 @@
   function _renderBadge() {
     const b = document.getElementById('snxTvReviewBadge');
     if (!b) return;
-    const n = _subs.filter(s => s.status === 'pending').length;
+    const n = _subs.filter(s => s.status === 'pending').length + _reports.length;
     b.textContent = n > 99 ? '99+' : String(n);
     b.style.display = n ? 'inline-block' : 'none';
   }
@@ -184,7 +253,7 @@
   /* ── rendering ───────────────────────────────────────────── */
 
   function _counts() {
-    const c = { pending: 0, approved: 0, rejected: 0, all: _subs.length };
+    const c = { pending: 0, approved: 0, rejected: 0, removed: 0, reports: _reports.length, all: _subs.length };
     _subs.forEach(s => { if (c[s.status] !== undefined) c[s.status]++; });
     return c;
   }
@@ -196,15 +265,18 @@
       '<button class="snx-tv-btn' + (_filter === key ? ' snx-tv-btn-primary' : '') + '" style="padding:6px 10px;font-size:12px;" ' +
       'onclick="window.SNXTvReview._setFilter(\'' + key + '\')">' + label + ' (' + c[key] + ')</button>';
 
-    const rows = _subs.filter(s => _filter === 'all' || s.status === _filter);
+    const rows = _filter === 'reports' ? [] : _subs.filter(s => _filter === 'all' || s.status === _filter);
     const head =
       '<p style="font-size:12px;color:#5a8aaa;margin:0 0 10px;">Member submissions. Nothing goes on air until you approve it. ' +
       'Approving adds it to the end of the channel you choose, credited to the member.</p>' +
       '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">' +
-        chip('pending', '⏳ Waiting') + chip('approved', '✅ Approved') + chip('rejected', '✖ Declined') + chip('all', 'All') +
+        chip('pending', '⏳ Waiting') + chip('reports', '🚩 Reports') + chip('approved', '✅ Approved') +
+        chip('rejected', '✖ Declined') + chip('removed', '⛔ Removed') + chip('all', 'All') +
       '</div>';
 
-    const body = rows.length
+    const body = _filter === 'reports'
+      ? _renderReports()
+      : rows.length
       ? rows.map(_renderItem).join('')
       : '<div style="color:#4a7a9a;font-size:13px;padding:10px 2px;">' +
           (_filter === 'pending' ? 'No submissions waiting. 🎉' : 'Nothing here yet.') + '</div>';
@@ -233,6 +305,8 @@
       ? '<span style="color:#3ddc84;font-weight:700;">✅ Approved → ' + _esc(_chName(s.approvedChannel)) + '</span>'
       : s.status === 'rejected'
         ? '<span style="color:#ff8080;font-weight:700;">✖ Declined</span>'
+      : s.status === 'removed'
+        ? '<span style="color:#ff8080;font-weight:700;">⛔ Taken off air</span>'
         : '<span style="color:#c9a227;font-weight:700;">⏳ Waiting</span>';
     const busy = !!_busy[id];
     const mode = _open[id];
@@ -247,14 +321,20 @@
           '<button class="snx-tv-btn snx-tv-btn-danger" ' + (busy ? 'disabled ' : '') + 'onclick="window.SNXTvReview._toggle(' + jid + ',\'reject\')">✖ Decline</button>' +
         '</div>';
     } else if (url) {
+      const canRemove = s.status === 'approved' && s.libraryId;
+      const canDelete = (s.status === 'rejected' || s.status === 'removed') && !s.fileDeleted && s.key;
       actions =
         '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">' +
-          '<button class="snx-tv-btn" onclick="window.SNXTvReview._toggle(' + jid + ',\'preview\')">' + (mode === 'preview' ? '■ Close preview' : '▶ Preview') + '</button>' +
+          (s.fileDeleted ? '' : '<button class="snx-tv-btn" onclick="window.SNXTvReview._toggle(' + jid + ',\'preview\')">' + (mode === 'preview' ? '■ Close preview' : '▶ Preview') + '</button>') +
+          (canRemove ? '<button class="snx-tv-btn snx-tv-btn-danger" ' + (busy ? 'disabled ' : '') + 'onclick="window.SNXTvReview._toggle(' + jid + ',\'remove\')">⛔ Take off air</button>' : '') +
+          (canDelete ? '<button class="snx-tv-btn snx-tv-btn-danger" ' + (busy ? 'disabled ' : '') + 'onclick="window.SNXTvReview._deleteFile(' + jid + ', this)">🗑 Delete file</button>' : '') +
         '</div>';
     }
 
     let panel = '';
-    if (mode === 'preview' && url) {
+    if (mode === 'remove' && s.status === 'approved') {
+      panel = _removePanel(id, s.libraryId);
+    } else if (mode === 'preview' && url && !s.fileDeleted) {
       panel = '<div data-preview-slot="' + _esc(id) + '" style="margin-top:8px;">' +
         (s.mediaKind === 'audio'
           ? '<audio data-preview-id="' + _esc(id) + '" controls preload="metadata" src="' + _esc(url) + '" style="width:100%;"></audio>'
@@ -298,8 +378,67 @@
       (s.description ? '<div style="font-size:13px;color:#c8e8ff;margin-top:6px;white-space:pre-wrap;word-break:break-word;">' + _esc(s.description) + '</div>' : '') +
       '<div style="font-size:12px;margin-top:6px;">' + status + '</div>' +
       (s.reviewNote ? '<div style="font-size:12px;color:#9bbdd8;margin-top:3px;">Note: ' + _esc(s.reviewNote) + '</div>' : '') +
+      (s.removedNote ? '<div style="font-size:12px;color:#ff9b9b;margin-top:3px;">Removed: ' + _esc(s.removedNote) + '</div>' : '') +
+      (s.fileDeleted ? '<div style="font-size:12px;color:#5a8aaa;margin-top:3px;">File deleted from storage.</div>' : '') +
       actions + panel +
     '</div>';
+  }
+
+  /** "Take off air" form; key = submission id or 'lib:'+mediaId (for reports). */
+  function _removePanel(key, libId) {
+    const k = _esc(key), jk = _attrJson(key), busy = !!_busy[key];
+    return '<div style="margin-top:10px;padding:10px;border:1px solid rgba(255,107,107,.35);border-radius:10px;">' +
+      '<div style="font-size:12px;color:#c8e8ff;margin-bottom:6px;">Removes it from every channel right away. Viewers move on to the next item without a jump.</div>' +
+      '<label style="font-size:11px;font-weight:700;color:#5a8aaa;text-transform:uppercase;">Reason (the creator will see this)</label>' +
+      '<textarea id="snxTvRvNoteX_' + k + '" maxlength="300" placeholder="e.g. Reported by viewers for copyrighted music" style="width:100%;min-height:54px;box-sizing:border-box;margin-top:4px;"></textarea>' +
+      '<button class="snx-tv-btn snx-tv-btn-danger" style="width:100%;padding:8px;margin-top:6px;" ' + (busy ? 'disabled ' : '') +
+        'onclick="window.SNXTvReview._takeOffAir(' + jk + ',' + _attrJson(libId) + ')">' + (busy ? 'Removing…' : 'Take off air') + '</button>' +
+    '</div>';
+  }
+
+  /** Open reports grouped by the reported media. */
+  function _renderReports() {
+    if (!_reports.length) return '<div style="color:#4a7a9a;font-size:13px;padding:10px 2px;">No open reports. 🎉</div>';
+    const groups = {};
+    _reports.forEach(r => { (groups[r.target || '?'] = groups[r.target || '?'] || []).push(r); });
+    return Object.keys(groups).map(libId => {
+      const reps = groups[libId];
+      const sub = _subForLib(libId);
+      const lib = _libInfo[libId];
+      const title = (sub && sub.title) || (lib && lib.title) || 'Unknown item';
+      const who = sub
+        ? (sub.submitterUsername ? '@' + sub.submitterUsername : sub.submitterName || sub.submitterUid)
+        : (lib && lib.creatorUsername ? '@' + lib.creatorUsername : 'Founder upload');
+      const url = _safeUrl((sub && sub.url) || (lib && lib.url));
+      const kind = (sub && sub.mediaKind) || (lib && lib.mediaKind) || 'video';
+      const key = 'lib:' + libId, jk = _attrJson(key);
+      const mode = _open[key];
+      const busy = !!_busy[key];
+      const offAir = sub && sub.status === 'removed';
+      let panel = '';
+      if (mode === 'remove') panel = _removePanel(key, libId);
+      else if (mode === 'preview' && url) panel = '<div data-preview-slot="' + _esc(key) + '" style="margin-top:8px;">' +
+        (kind === 'audio'
+          ? '<audio data-preview-id="' + _esc(key) + '" controls preload="metadata" src="' + _esc(url) + '" style="width:100%;"></audio>'
+          : '<video data-preview-id="' + _esc(key) + '" controls playsinline preload="metadata" src="' + _esc(url) + '" style="width:100%;max-height:320px;border-radius:10px;background:#000;"></video>') +
+        '</div>';
+      return '<div style="border:1px solid rgba(255,107,107,.3);border-radius:12px;padding:10px 12px;margin-bottom:10px;">' +
+        '<div style="font-weight:700;color:#e6f5ff;word-break:break-word;">🚩 ' + _esc(title) + '</div>' +
+        '<div style="font-size:12px;color:#8fc4e8;margin-top:3px;">by ' + _esc(who) + ' · ' + reps.length + ' open report' + (reps.length > 1 ? 's' : '') +
+          (offAir ? ' · <span style="color:#ff8080;">already off air</span>' : '') + (lib && lib.missing ? ' · <span style="color:#ff8080;">no longer in the library</span>' : '') + '</div>' +
+        reps.slice(0, 5).map(r =>
+          '<div style="font-size:12px;color:#c8e8ff;margin-top:6px;padding-left:8px;border-left:2px solid rgba(255,107,107,.4);word-break:break-word;">' +
+            '<b>' + _esc(r.reason || 'other') + '</b> — ' + _esc(r.fromName || 'member') + ' · ' + _esc(_ago(r.ts)) +
+            (r.body ? '<div style="color:#9bbdd8;white-space:pre-wrap;">' + _esc(r.body) + '</div>' : '') +
+          '</div>').join('') +
+        (reps.length > 5 ? '<div style="font-size:12px;color:#5a8aaa;margin-top:4px;">+' + (reps.length - 5) + ' more</div>' : '') +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">' +
+          (url ? '<button class="snx-tv-btn" onclick="window.SNXTvReview._toggle(' + jk + ',\'preview\')">' + (mode === 'preview' ? '■ Close preview' : '▶ Preview') + '</button>' : '') +
+          (offAir || (lib && lib.missing) ? '' : '<button class="snx-tv-btn snx-tv-btn-danger" ' + (busy ? 'disabled ' : '') + 'onclick="window.SNXTvReview._toggle(' + jk + ',\'remove\')">⛔ Take off air</button>') +
+          '<button class="snx-tv-btn" ' + (busy ? 'disabled ' : '') + 'onclick="window.SNXTvReview._dismissReports(' + _attrJson(libId) + ')">✔ Dismiss (keep on air)</button>' +
+        '</div>' + panel +
+      '</div>';
+    }).join('');
   }
 
   /* ── actions ─────────────────────────────────────────────── */
@@ -443,12 +582,143 @@
     }
   }
 
+  /**
+   * Take a media item off every channel.  key = submission id, or
+   * 'lib:'+mediaId when started from a report.
+   */
+  async function _takeOffAir(key, libId) {
+    if (!_isFounder() || _busy[key] || !libId) return;
+    const ta = document.getElementById('snxTvRvNoteX_' + key);
+    const note = ((ta && ta.value) || '').trim().slice(0, 300);
+    if (!note) { _toast('Add a short reason so the creator knows why.'); if (ta) ta.focus(); return; }
+
+    _busy[key] = true; _render();
+    try {
+      const fs = _fs(), db = _db(), me = _me();
+      const sub = _subs.find(x => x.id === key) || _subForLib(libId);
+      const lib = _libInfo[libId];
+
+      // Every channel slot that plays this media
+      const itSnap = await fs.getDocs(fs.query(fs.collection(db, COL_CH_ITEMS), fs.where('mediaId', '==', libId)));
+      const slotIds = [], chans = new Set();
+      itSnap.forEach(d => { slotIds.push(d.id); if (d.data().channelId) chans.add(d.data().channelId); });
+
+      // Keep each affected channel's clock steady for viewers
+      const epochs = {};
+      for (const ch of chans) {
+        const all = await fs.getDocs(fs.query(fs.collection(db, COL_CH_ITEMS), fs.where('channelId', '==', ch)));
+        const docs = [];
+        all.forEach(d => docs.push(d.data()));
+        const e = await _epochKeepingNow(fs, db, ch, docs, [libId]);
+        if (e) epochs[ch] = e;
+      }
+
+      const batch = fs.writeBatch(db);
+      slotIds.forEach(id => batch.delete(fs.doc(db, COL_CH_ITEMS, id)));
+      Object.keys(epochs).forEach(ch => batch.update(fs.doc(db, COL_CHANNELS, ch), { epochMs: epochs[ch] }));
+      if (sub) batch.update(fs.doc(db, COL_SUBS, sub.id), {
+        status: 'removed', removedNote: note, removedBy: me ? me.uid : '', removedAt: fs.serverTimestamp(),
+      });
+      await batch.commit();
+
+      // Reports are moderator-gated separately; never let them undo the removal
+      await _closeReports(libId, 'resolved', 'removed');
+
+      _open[key] = null;
+      const title = (sub && sub.title) || (lib && lib.title) || 'Untitled';
+      _toast('⛔ "' + title + '" is off air' + (slotIds.length ? ' (' + slotIds.length + ' channel slot' + (slotIds.length > 1 ? 's' : '') + ')' : '') + '.');
+      const creatorUid = (sub && sub.submitterUid) || (lib && lib.creatorUid) || '';
+      if (creatorUid) _notify({ submitterUid: creatorUid },
+        '📺 "' + title + '" was taken off Shadow Nexus TV. Reason: ' + note);
+    } catch (e) {
+      console.warn(LOG, 'take off air failed', e);
+      _toast('❌ Could not take it off air: ' + (e && e.message));
+    } finally {
+      delete _busy[key];
+      _render();
+    }
+  }
+
+  async function _closeReports(libId, status, resolution) {
+    const fs = _fs(), me = _me();
+    const open = _reports.filter(r => r.target === libId);
+    if (!open.length) return 0;
+    try {
+      const batch = fs.writeBatch(_db());
+      open.forEach(r => batch.update(fs.doc(_db(), COL_REPORTS, r.id), {
+        status, resolution, resolvedBy: me ? me.uid : '', resolvedAt: Date.now(),
+      }));
+      await batch.commit();
+      return open.length;
+    } catch (e) {
+      console.warn(LOG, 'report update failed', e && e.message);
+      _toast('⚠️ Could not close the reports: ' + (e && e.message));
+      return 0;
+    }
+  }
+
+  async function _dismissReports(libId) {
+    if (!_isFounder()) return;
+    const key = 'lib:' + libId;
+    if (_busy[key]) return;
+    _busy[key] = true; _render();
+    try {
+      const n = await _closeReports(libId, 'dismissed', 'kept');
+      if (n) _toast('✔ Dismissed ' + n + ' report' + (n > 1 ? 's' : '') + ' — it stays on air.');
+    } finally { delete _busy[key]; _render(); }
+  }
+
+  /** Delete a declined / removed submission's file from storage (two taps). */
+  async function _deleteFile(id, btn) {
+    if (!_isFounder() || _busy[id]) return;
+    const s = _subs.find(x => x.id === id);
+    if (!s || !(s.status === 'rejected' || s.status === 'removed') || s.fileDeleted || !s.key) return;
+    if (btn && btn.dataset.armed !== '1') {
+      btn.dataset.armed = '1';
+      btn.textContent = 'Tap again to delete for good';
+      setTimeout(() => { if (btn.isConnected) { btn.dataset.armed = ''; btn.textContent = '🗑 Delete file'; } }, 4000);
+      return;
+    }
+    _busy[id] = true; _render();
+    try {
+      const fs = _fs(), db = _db(), me = _me();
+      // Never delete a file the Founder has since put back on a channel
+      if (s.libraryId) {
+        const inUse = await fs.getDocs(fs.query(fs.collection(db, COL_CH_ITEMS), fs.where('mediaId', '==', s.libraryId)));
+        if (!inUse.empty) { _toast('⚠️ This file is on a channel again — remove it there first.'); return; }
+      }
+      const token = await me.getIdToken();
+      const res = await fetch(WORKER + '/tv/delete-media', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ key: s.key }),
+      });
+      if (!res.ok) {
+        let msg = 'HTTP ' + res.status;
+        try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) {}
+        throw new Error(msg);
+      }
+      const batch = fs.writeBatch(db);
+      batch.update(fs.doc(db, COL_SUBS, id), { fileDeleted: true, fileDeletedAt: fs.serverTimestamp() });
+      if (s.libraryId) batch.delete(fs.doc(db, COL_LIBRARY, s.libraryId));
+      await batch.commit();
+      _toast('🗑 File deleted.');
+    } catch (e) {
+      console.warn(LOG, 'delete file failed', e);
+      _toast('❌ Could not delete the file: ' + (e && e.message));
+    } finally {
+      delete _busy[id];
+      _render();
+    }
+  }
+
   /* ── public ──────────────────────────────────────────────── */
 
   function mount(rootEl) {
     if (!_isFounder() || !rootEl) return;
     _root = rootEl;
     _subscribe();
+    _subscribeReports();
     _loadChannels().then(_render);
     _render();
   }
@@ -456,11 +726,13 @@
   function startBadge() {
     if (!_isFounder()) return;
     _subscribe();
+    _subscribeReports();
   }
 
   global.SNXTvReview = {
     mount, startBadge,
     _setFilter, _toggle, _approve, _reject, _quickReason,
+    _takeOffAir, _dismissReports, _deleteFile, _epochKeepingNow,
     get version() { return VERSION; },
   };
 
