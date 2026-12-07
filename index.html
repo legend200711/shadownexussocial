@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-TV-REVIEW-001">
+<meta name="snx-commit" content="SNS-2026-TV-CREDIT-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -7499,6 +7499,9 @@ body.arcade-fs-ios body::after { display:none !important; }
             </div>
         </div>
     </div>
+
+    <!-- ── Shadow Nexus TV creator credit (filled by snx-tv-credit.js; hidden unless they have TV content on air) ── -->
+    <div class="section-card" id="snxTvCreditCard" style="display:none;"></div>
 
     <!-- ── Profile tabs ── -->
     <div class="profile-tabs">
@@ -16638,6 +16641,8 @@ body.arcade-fs-ios body::after { display:none !important; }
       const navEl = document.getElementById('navProfile');
       if (navEl) navEl.classList.add('active-nav');
       window.switchProfileTab('wall');
+      // Shadow Nexus TV creator credit card (no-op if TV is hidden or the module is absent)
+      try { if (window.SNXTvCredit) window.SNXTvCredit.renderProfile(uid); } catch (_) {}
 
       const isSelf = uid === currentUser.uid;
       // Show/hide owner-only UI
@@ -31800,8 +31805,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-TV-REVIEW-001';
-  var SW_VER   = 'v108';
+  var BUILD_ID = 'SNS-2026-TV-CREDIT-001';
+  var SW_VER   = 'v109';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32079,10 +32084,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-TV-REVIEW-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-TV-CREDIT-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v108' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v109' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32197,8 +32202,8 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-TV-REVIEW-001';
-  var _SNX_SW_VER   = 'v108';
+  var _SNX_BUILD    = 'SNS-2026-TV-CREDIT-001';
+  var _SNX_SW_VER   = 'v109';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
 
@@ -33857,6 +33862,8 @@ window.snxFounderPanelCleanup = (function() {
      Build: SNS-2026-STAGE2B-001
      ═══════════════════════════════════════════════════════════ -->
 <script src="snx-feature-loader.js?v=SNS-2026-STAGE2B-001"></script>
+<!-- Shadow Nexus TV creator credit on profiles (small, read-only; removable) -->
+<script src="snx-tv-credit.js?v=SNS-2026-TV-CREDIT-001" defer></script>
 
 <!-- ═══════════════════════════════════════════════════════════
      PERFORMANCE SETTINGS UI — Settings page + Founder dashboard
