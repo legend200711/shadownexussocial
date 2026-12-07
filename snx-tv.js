@@ -30,7 +30,7 @@
      CONSTANTS
   ════════════════════════════════════════════════════════════ */
 
-  const BUILD  = 'SNS-2026-TV-STATION-002';
+  const BUILD  = 'SNS-2026-TV-NETWORK-001';
   const WORKER = 'https://yellow-term-11e6.nthntjrn.workers.dev';
   const LOG    = '[SNX-TV]';
 
@@ -190,6 +190,246 @@
   }
 
   /* ════════════════════════════════════════════════════════════
+     SHARED BROADCAST CLOCK  (SNS-2026-TV-NETWORK-001)
+
+     Every viewer computes the SAME position from the same inputs, so a
+     channel plays like a real 24/7 station instead of per-device:
+
+       elapsed  = (serverNow − channel.epochMs) mod  Σ item durations
+       position = walk the ordered queue until `elapsed` lands in an item
+
+     Inputs:
+       - channel.epochMs  — written once by the Founder (network setup)
+       - tv_channel_items order + tv_library duration (seconds)
+       - serverNow        — local clock corrected by the HTTP Date header
+
+     If a channel has no epoch, or any item's duration is still unknown,
+     the old per-device timeline is used instead (nothing breaks).  The
+     Founder's client backfills missing durations automatically.
+  ════════════════════════════════════════════════════════════ */
+
+  const IMAGE_SLOT_SEC   = 10;     // images stay on screen this long
+  const DRIFT_CHECK_MS   = 15000;  // how often a playing viewer re-checks the clock
+  const DRIFT_TOLERANCE  = 6;      // seconds of drift tolerated before re-seeking
+
+  /* The five fixed network channels.  IDs are stable so the setup action is
+     idempotent — running it twice never creates duplicates. */
+  const NETWORK_CHANNELS = [
+    { id: 'nexus-live', name: 'Shadow Nexus Live', icon: '🔴', order: 1,
+      description: 'The flagship Shadow Nexus channel — the best of the network, around the clock.' },
+    { id: 'music',      name: 'Shadow Music TV',   icon: '🎵', order: 2,
+      description: 'Music videos and songs from Shadow Nexus artists.' },
+    { id: 'funny',      name: 'Shadow Funny TV',   icon: '😂', order: 3,
+      description: 'Funny clips submitted by the community.' },
+    { id: 'gaming',     name: 'Shadow Gaming TV',  icon: '🎮', order: 4,
+      description: 'Gameplay, highlights and gaming creators.' },
+    { id: 'creator',    name: 'Shadow Creator TV', icon: '🎬', order: 5,
+      description: 'Spotlight on Shadow Nexus creators and their work.' },
+  ];
+
+  let _clockOffsetMs     = 0;      // serverNow − Date.now()
+  let _clockSyncedAt     = 0;
+  let _clockSyncPromise  = null;
+  let _restoreSeekMediaId = null;  // broadcast restore targets this media id
+  let _driftTimer        = null;
+  let _durationBackfilled = {};    // mediaId → true (founder backfill, once per session)
+
+  /** Authoritative "now" in ms (server-corrected). */
+  function _serverNow() { return Date.now() + _clockOffsetMs; }
+
+  /**
+   * Estimate the server clock from the HTTP Date header of an uncached HEAD
+   * request.  HEAD is never handled by the service worker, and cache:no-store
+   * guarantees a fresh response.  Resolution is one second, which is plenty
+   * for a TV schedule.  Falls back to the device clock on any failure.
+   */
+  function _syncClock(force) {
+    if (!force && _clockSyncPromise && (Date.now() - _clockSyncedAt) < 10 * 60 * 1000) {
+      return _clockSyncPromise;
+    }
+    _clockSyncPromise = new Promise(resolve => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      setTimeout(finish, 3000);
+      try {
+        const t0 = Date.now();
+        fetch('version.json?_tvclock=' + t0, { method: 'HEAD', cache: 'no-store' })
+          .then(res => {
+            const t1 = Date.now();
+            const hdr = res.headers.get('date');
+            const srv = hdr ? Date.parse(hdr) : NaN;
+            if (isFinite(srv)) {
+              // Date header is truncated to the second → add 500 ms on average.
+              const off = (srv + 500 + (t1 - t0) / 2) - t1;
+              // Ignore absurd values (bad proxy, cached header)
+              if (Math.abs(off) < 12 * 3600 * 1000) {
+                _clockOffsetMs = off;
+                _clockSyncedAt = Date.now();
+                console.log(LOG, 'broadcast clock offset', Math.round(off) + 'ms');
+              }
+            }
+            finish();
+          })
+          .catch(finish);
+      } catch (_) { finish(); }
+    });
+    return _clockSyncPromise;
+  }
+
+  /** Slot length in seconds for one queue item, or null if not yet known. */
+  function _itemSlotSec(item) {
+    if (!item) return null;
+    if (item.mediaKind === 'image') return IMAGE_SLOT_SEC;
+    const d = Number(item.duration);
+    return (isFinite(d) && d > 0) ? d : null;
+  }
+
+  /** The broadcast epoch of a channel (ms) or null. */
+  function _channelEpoch(ch) {
+    if (!ch) return null;
+    const e = Number(ch.epochMs);
+    return (isFinite(e) && e > 0) ? e : null;
+  }
+
+  /**
+   * Pure timeline function — same inputs, same answer on every device.
+   * Returns { idx, positionSec, slotSec } or null when the channel cannot be
+   * broadcast yet (no epoch, empty queue or an item with unknown duration).
+   */
+  function _bcTimeline(epochMs, queue, nowMs) {
+    if (!epochMs || !queue || queue.length === 0) return null;
+    let total = 0;
+    const slots = [];
+    for (const it of queue) {
+      const s = _itemSlotSec(it);
+      if (s === null) return null;
+      slots.push(s);
+      total += s;
+    }
+    if (total <= 0) return null;
+    let elapsed = ((nowMs - epochMs) / 1000) % total;
+    if (elapsed < 0) elapsed += total;
+    for (let i = 0; i < slots.length; i++) {
+      if (elapsed < slots[i]) return { idx: i, positionSec: elapsed, slotSec: slots[i] };
+      elapsed -= slots[i];
+    }
+    return { idx: 0, positionSec: 0, slotSec: slots[0] };
+  }
+
+  /** Broadcast target for the active channel right now, or null. */
+  function _bcTarget() {
+    if (!_activeChannel) return null;
+    return _bcTimeline(_channelEpoch(_activeChannel), _mediaQueue, _serverNow());
+  }
+
+  /** True when the active channel is running on the shared clock. */
+  function _isBroadcasting() { return !!_bcTarget(); }
+
+  /**
+   * Point the player at the broadcast position.  Returns true if handled,
+   * false if the caller should fall back to the per-device timeline.
+   */
+  function _bcApplyTarget(reason) {
+    const t = _bcTarget();
+    if (!t) return false;
+    const item = _mediaQueue[t.idx];
+    _queueIdx = t.idx;
+    _restoreSeekMediaId = item.id;
+    // Small positions are not worth a seek (avoids a stall at item start)
+    _restoreSeekPending = t.positionSec > 1;
+    _restoreSeekTime    = t.positionSec;
+    console.log(LOG, 'broadcast', reason || '', '— item:', item.title || item.id,
+      'idx:', t.idx, 'pos:', t.positionSec.toFixed(1) + 's');
+    return true;
+  }
+
+  /** Periodic drift correction while a broadcast channel is playing. */
+  function _startDriftCheck() {
+    _stopDriftCheck();
+    _driftTimer = setInterval(_driftCheck, DRIFT_CHECK_MS);
+  }
+  function _stopDriftCheck() {
+    if (_driftTimer !== null) { clearInterval(_driftTimer); _driftTimer = null; }
+  }
+  function _driftCheck() {
+    if (!_playing || _autoplayBlocked) return;
+    const t = _bcTarget();
+    if (!t) return;
+    const cur = _mediaQueue[_queueIdx];
+    const want = _mediaQueue[t.idx];
+    if (!cur || !want) return;
+    if (cur.id !== want.id) {
+      // The schedule moved on (or the Founder re-ordered the channel).
+      // Stop the old element first so it cannot keep playing underneath or
+      // fire a late 'ended' that would skip the new item.
+      _stopPlayback();
+      _bcApplyTarget('drift: item changed');
+      _playItem(want);
+      return;
+    }
+    if (cur.mediaKind === 'image') return;
+    const el = cur.mediaKind === 'video' ? _getVideoEl() : _getAudioEl();
+    if (!el || el.paused || !isFinite(el.currentTime)) return;
+    const drift = el.currentTime - t.positionSec;
+    if (Math.abs(drift) > DRIFT_TOLERANCE && t.positionSec < (el.duration || Infinity)) {
+      console.log(LOG, 'drift', drift.toFixed(1) + 's — re-syncing to', t.positionSec.toFixed(1) + 's');
+      try { el.currentTime = t.positionSec; } catch (_) {}
+    }
+  }
+
+  /**
+   * Measure a media file's duration in seconds without playing it.
+   * `src` may be a URL or a File/Blob.  Resolves null on failure/timeout.
+   */
+  function _probeDuration(src, kind) {
+    return new Promise(resolve => {
+      if (kind === 'image') { resolve(IMAGE_SLOT_SEC); return; }
+      let url = src, revoke = false;
+      if (typeof src !== 'string') {
+        try { url = URL.createObjectURL(src); revoke = true; } catch (_) { resolve(null); return; }
+      }
+      const el = document.createElement(kind === 'video' ? 'video' : 'audio');
+      el.preload = 'metadata';
+      el.muted = true;
+      let settled = false;
+      const done = v => {
+        if (settled) return;
+        settled = true;
+        try { el.removeAttribute('src'); el.load(); } catch (_) {}
+        if (revoke) { try { URL.revokeObjectURL(url); } catch (_) {} }
+        resolve(v);
+      };
+      el.addEventListener('loadedmetadata', () => {
+        const d = el.duration;
+        done(isFinite(d) && d > 0 ? Math.round(d * 10) / 10 : null);
+      });
+      el.addEventListener('error', () => done(null));
+      setTimeout(() => done(null), 20000);
+      el.src = url;
+    });
+  }
+
+  /**
+   * Founder-only: save a measured duration back to the library doc so every
+   * viewer's broadcast clock can include this item.  Viewers never write.
+   */
+  function _backfillDuration(item, seconds) {
+    if (!_isFounder() || !item || !item.id || !(seconds > 0)) return;
+    if (item._legacy || _durationBackfilled[item.id]) return;
+    const known = Number(item.duration);
+    if (isFinite(known) && known > 0 && Math.abs(known - seconds) < 1) return;
+    _durationBackfilled[item.id] = true;
+    const d = Math.round(seconds * 10) / 10;
+    _fsUpdateDoc(_fsDoc(COL_LIBRARY, item.id), { duration: d })
+      .then(() => {
+        item.duration = d;
+        if (_libraryCache[item.id]) _libraryCache[item.id].duration = d;
+        console.log(LOG, 'duration saved for', item.title || item.id, d + 's');
+      })
+      .catch(e => console.warn(LOG, 'duration backfill failed', e && e.message));
+  }
+
+  /* ════════════════════════════════════════════════════════════
      VIEW STATE  (home | player)
   ════════════════════════════════════════════════════════════ */
 
@@ -339,6 +579,10 @@
         _channels = [];
         snap.forEach(d => _channels.push({ id: d.id, ...d.data() }));
         _channels.sort((a, b) => (a.order || 0) - (b.order || 0));
+        if (_activeChannel) {
+          const fresh = _channels.find(c => c.id === _activeChannel.id);
+          if (fresh) _activeChannel = fresh;
+        }
         _renderGuide();
         _renderHomeChannels();
         _renderStudioChannelList();
@@ -467,7 +711,7 @@
 
     _studioMediaUnsub = _fsOnSnapshot(q, snap => {
       const items = [];
-      snap.forEach(d => items.push({ id: d.id, ...d.data() }));
+      snap.forEach(d => items.push({ id: d.id, ...d.data(), _legacy: true }));
       items.sort((a, b) => (a.order || 0) - (b.order || 0));
       _mediaQueue = items;
       _onMediaQueueUpdated();
@@ -478,6 +722,8 @@
     if (_mediaQueue.length === 0) { _showWaiting(); return; }
     _clearWaiting();
     if (!_playing) {
+      // Shared broadcast clock first — every viewer lands on the same moment.
+      if (_bcApplyTarget('join')) { _playItem(_mediaQueue[_queueIdx]); return; }
       // Use _pbTimeline() to compute the station's current position accounting
       // for time that passed while the viewer was away — matching Radio's behaviour.
       const saved = _pbLoad();
@@ -512,6 +758,7 @@
     if (!_isAutoSelect && _activeChannel && _activeChannel.id !== channelId) {
       _restoreSeekPending = false;
       _restoreSeekTime = 0;
+      _restoreSeekMediaId = null;
     }
 
     _pbStopCheckpoint();
@@ -533,10 +780,19 @@
   ════════════════════════════════════════════════════════════ */
 
   function _getVideoEl() { return _el('snxTvVideo'); }
+  /** True if `el` is the media element the current queue item plays in. */
+  function _isCurrentEl(el) {
+    const item = _mediaQueue[_queueIdx];
+    if (!item || !_playing) return false;
+    if (item.mediaKind === 'video') return el === _getVideoEl();
+    if (item.mediaKind === 'audio') return el === _getAudioEl();
+    return false;
+  }
   function _getAudioEl() { return _el('snxTvAudio'); }
 
   function _stopPlayback() {
     _playing = false;
+    _stopDriftCheck();
     if (_advanceTimer !== null) { clearTimeout(_advanceTimer); _advanceTimer = null; }
     const vid = _getVideoEl();
     const aud = _getAudioEl();
@@ -571,10 +827,19 @@
     // Clear any restore that was set for a DIFFERENT item — keeps position-to-item
     // matching correct when _advanceQueue() moves to a new track.
     if (_restoreSeekPending) {
-      const saved = _pbLoad();
-      if (!saved || saved.mediaId !== item.id) {
-        _restoreSeekPending = false;
-        _restoreSeekTime = 0;
+      if (_restoreSeekMediaId) {
+        // Broadcast restore — valid only for the item the clock pointed at
+        if (_restoreSeekMediaId !== item.id) {
+          _restoreSeekPending = false;
+          _restoreSeekTime = 0;
+          _restoreSeekMediaId = null;
+        }
+      } else {
+        const saved = _pbLoad();
+        if (!saved || saved.mediaId !== item.id) {
+          _restoreSeekPending = false;
+          _restoreSeekTime = 0;
+        }
       }
     }
 
@@ -613,8 +878,17 @@
       _playing = true;
       _showImageItem(item);
       _setPlayState('playing');
-      _advanceTimer = setTimeout(_advanceQueue, 10000);
+      let imgMs = IMAGE_SLOT_SEC * 1000;
+      if (_restoreSeekPending && _restoreSeekMediaId === item.id) {
+        imgMs = Math.max(500, (IMAGE_SLOT_SEC - _restoreSeekTime) * 1000);
+      }
+      _restoreSeekPending = false;
+      _restoreSeekTime = 0;
+      _restoreSeekMediaId = null;
+      _advanceTimer = setTimeout(_advanceQueue, imgMs);
     }
+
+    if (_isBroadcasting()) _startDriftCheck(); else _stopDriftCheck();
   }
 
   function _tryPlay(mediaEl) {
@@ -648,6 +922,19 @@
     _advanceTimer = null;
     if (!_playing) return;  // guard: ignore stale callbacks after _stopPlayback()
     if (_mediaQueue.length === 0) { _showWaiting(); return; }
+    const prevIdx = _queueIdx;
+    if (_bcApplyTarget('advance')) {
+      // The media element can finish a moment before the clock does (or an
+      // item errored).  Never replay the same item — move to the next slot.
+      if (_queueIdx === prevIdx && _mediaQueue.length > 1) {
+        _queueIdx = (prevIdx + 1) % _mediaQueue.length;
+        _restoreSeekPending = false;
+        _restoreSeekTime = 0;
+        _restoreSeekMediaId = null;
+      }
+      _playItem(_mediaQueue[_queueIdx]);
+      return;
+    }
     _queueIdx = (_queueIdx + 1) % _mediaQueue.length;
     _playItem(_mediaQueue[_queueIdx]);
   }
@@ -945,7 +1232,9 @@
     // Re-compute the authoritative station position at the moment the viewer
     // taps "Enable Sound" — the saved checkpoint may now be stale (time passed
     // since the page loaded or since the autoplay block was first shown).
-    if (_activeChannel) {
+    if (_activeChannel && _bcApplyTarget('enable-sound')) {
+      // handled by the shared clock
+    } else if (_activeChannel) {
       const saved = _pbLoad();
       if (saved && saved.channelId === _activeChannel.id) {
         const result = _pbTimeline(saved, _mediaQueue);
@@ -1771,6 +2060,10 @@
     if (prog) prog.classList.add('visible');
     if (bar)  bar.style.width = '0%';
 
+    // Measure the length from the local file so the item can join the
+    // shared broadcast clock immediately (no backfill needed).
+    const durationP = _probeDuration(file, mediaKind);
+
     _getIdToken().then(token => {
       const fd = new FormData();
       fd.append('file', file);
@@ -1791,7 +2084,7 @@
         let res;
         try { res = JSON.parse(xhr.responseText); } catch (_) { res = {}; }
         if (xhr.status === 200 && res.url) {
-          _onLibraryUploadSuccess(res, title, artist, mediaKind);
+          _onLibraryUploadSuccess(res, title, artist, mediaKind, durationP);
         } else {
           _showStatus('snxTvLibUploadStatus', 'Upload failed: ' + (res.error || xhr.status), 'err');
           if (prog) setTimeout(() => prog.classList.remove('visible'), 2000);
@@ -1805,7 +2098,7 @@
     }).catch(e => _showStatus('snxTvLibUploadStatus', 'Auth error: ' + e.message, 'err'));
   }
 
-  function _onLibraryUploadSuccess(res, title, artist, mediaKind) {
+  function _onLibraryUploadSuccess(res, title, artist, mediaKind, durationP) {
     const prog = _el('snxTvLibUploadProgressWrap');
 
     const mediaData = {
@@ -1819,7 +2112,11 @@
       createdAt: Date.now(),
     };
 
-    _fsAddDoc(_fsCollection(COL_LIBRARY), mediaData)
+    Promise.resolve(durationP).catch(() => null)
+      .then(dur => {
+        if (dur > 0) mediaData.duration = dur;
+        return _fsAddDoc(_fsCollection(COL_LIBRARY), mediaData);
+      })
       .then(() => {
         _showStatus('snxTvLibUploadStatus', '✓ Upload complete! Media saved to library.', 'ok');
         if (prog) setTimeout(() => prog.classList.remove('visible'), 1500);
@@ -1829,6 +2126,110 @@
         _showStatus('snxTvLibUploadStatus', 'Firestore error: ' + e.message, 'err');
         if (prog) prog.classList.remove('visible');
       });
+  }
+
+  /* ════════════════════════════════════════════════════════════
+     NETWORK SETUP  (Founder only)
+  ════════════════════════════════════════════════════════════ */
+
+  /**
+   * Create the five network channels and give every channel a broadcast
+   * epoch.  Idempotent: existing channels keep their name/description/order;
+   * only missing fields are added.  Never deletes anything.
+   */
+  async function _studioSetupNetwork() {
+    if (!_isFounder()) return;
+    _showStatus('snxTvNetworkStatus', 'Setting up the network…', 'info');
+    await _syncClock();
+    const epoch = Math.floor(_serverNow());
+    let created = 0, clocked = 0;
+    try {
+      for (const def of NETWORK_CHANNELS) {
+        const existing = _channels.find(c => c.id === def.id);
+        const data = {};
+        if (!existing) {
+          Object.assign(data, {
+            id: def.id, name: def.name, description: def.description, icon: def.icon,
+            artworkUrl: '', order: def.order, network: true, createdAt: Date.now(),
+          });
+          created++;
+        }
+        if (!_channelEpoch(existing)) { data.epochMs = epoch; if (existing) clocked++; }
+        if (Object.keys(data).length) await _fsSetDoc(_fsDoc(COL_CHANNELS, def.id), data, { merge: true });
+      }
+      // Older custom channels join the shared clock too (content untouched)
+      for (const ch of _channels) {
+        if (NETWORK_CHANNELS.some(d => d.id === ch.id)) continue;
+        if (_channelEpoch(ch)) continue;
+        await _fsSetDoc(_fsDoc(COL_CHANNELS, ch.id), { epochMs: epoch }, { merge: true });
+        clocked++;
+      }
+      _showStatus('snxTvNetworkStatus',
+        '✓ Network ready — ' + created + ' channel(s) created, ' + clocked + ' existing channel(s) put on the shared clock.', 'ok');
+    } catch (e) {
+      _showStatus('snxTvNetworkStatus', 'Error: ' + (e && e.message), 'err');
+    }
+  }
+
+  /** Measure and save the length of every library item that has none. */
+  async function _studioScanDurations() {
+    if (!_isFounder()) return;
+    const todo = _libraryAll.filter(m =>
+      (m.mediaKind === 'video' || m.mediaKind === 'audio') && !(Number(m.duration) > 0) && m.url);
+    if (todo.length === 0) {
+      _showStatus('snxTvNetworkStatus', '✓ Every video and song already has its length.', 'ok');
+      return;
+    }
+    let ok = 0, failed = 0;
+    for (let i = 0; i < todo.length; i++) {
+      const m = todo[i];
+      _showStatus('snxTvNetworkStatus', 'Measuring ' + (i + 1) + ' of ' + todo.length + ': ' + (m.title || m.id) + '…', 'info');
+      const d = await _probeDuration(m.url, m.mediaKind);
+      if (d > 0) {
+        try { await _fsUpdateDoc(_fsDoc(COL_LIBRARY, m.id), { duration: d }); ok++; }
+        catch (_) { failed++; }
+      } else {
+        failed++;
+      }
+    }
+    _showStatus('snxTvNetworkStatus',
+      '✓ Saved ' + ok + ' length(s)' + (failed ? ' — ' + failed + ' could not be read (check the file plays).' : '.'),
+      failed ? 'err' : 'ok');
+  }
+
+  /* TV visibility for members — siteSettings/pageVisibility.tv (default OFF).
+     The Founder always sees TV; members only when this is switched on. */
+  function _isTvPublic() {
+    const v = global._snxPageVisibilityData;
+    return !!(v && v.tv === true);
+  }
+
+  function _renderPublicBtn() {
+    const b = _el('snxTvPublicBtn');
+    if (!b) return;
+    const on = _isTvPublic();
+    b.textContent = on ? '👁 TV is visible to members — hide it' : '🔒 TV is Founder-only — show it to members';
+    b.className = 'snx-tv-btn ' + (on ? 'snx-tv-btn-danger' : 'snx-tv-btn-success');
+  }
+
+  async function _studioTogglePublic() {
+    if (!_isFounder()) return;
+    const next = !_isTvPublic();
+    const ok = global.confirm
+      ? global.confirm(next
+          ? 'Show Shadow Nexus TV to all members now?'
+          : 'Hide Shadow Nexus TV from members? (You will still see it.)')
+      : true;
+    if (!ok) return;
+    try {
+      await _fsSetDoc(_fsDoc('siteSettings', 'pageVisibility'), { tv: next }, { merge: true });
+      global._snxPageVisibilityData = Object.assign({}, global._snxPageVisibilityData || {}, { tv: next });
+      if (typeof global._applyPageVisibility === 'function') global._applyPageVisibility(global._snxPageVisibilityData);
+      _renderPublicBtn();
+      _showStatus('snxTvNetworkStatus', next ? '✓ TV is now visible to members.' : '✓ TV is hidden from members.', 'ok');
+    } catch (e) {
+      _showStatus('snxTvNetworkStatus', 'Error: ' + (e && e.message), 'err');
+    }
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -1844,9 +2245,14 @@
       return;
     }
 
+    _renderPublicBtn();
     list.innerHTML = _channels.map(ch => (
       '<li class="snx-tv-ch-row">' +
-        '<span class="snx-tv-ch-row-name">' + _esc(ch.name) + '</span>' +
+        '<span class="snx-tv-ch-row-name">' + _esc((ch.icon ? ch.icon + ' ' : '') + ch.name) +
+          '<span style="display:block;font-size:10px;font-weight:600;color:' +
+            (_channelEpoch(ch) ? '#3ddc84' : '#c9a227') + ';">' +
+            (_channelEpoch(ch) ? '● Shared clock on' : '○ No broadcast clock — run Set up') +
+          '</span></span>' +
         '<button class="snx-tv-btn snx-tv-btn-primary" ' +
           'onclick="window.SNXTv.studioOpenChannelContent(' + _json(ch.id) + ')">Manage Content</button>' +
         '<button class="snx-tv-btn snx-tv-btn-danger" ' +
@@ -2443,6 +2849,16 @@
 
         /* ══ CHANNELS MANAGEMENT PANE ══ */
         '<div class="snx-tv-studio-pane" data-pane="channels">',
+          /* ── Shadow Nexus Network (24/7 shared broadcast) ── */
+          '<div class="snx-tv-create-ch-form" id="snxTvNetworkBox" style="margin-bottom:14px;">',
+            '<div style="font-size:12px;font-weight:800;color:#00AEEF;letter-spacing:.5px;text-transform:uppercase;margin-bottom:6px;">📡 Shadow Nexus Network</div>',
+            '<p style="font-size:12px;color:#5a8aaa;margin:0 0 10px;">Every viewer sees the same moment on each channel, like real TV. ',
+              'Set up creates the 5 network channels (safe to run again) and starts the broadcast clock.</p>',
+            '<button class="snx-tv-btn snx-tv-btn-success" onclick="window.SNXTv.studioSetupNetwork()" style="width:100%;padding:8px;margin-bottom:6px;">Set up the 5 network channels</button>',
+            '<button class="snx-tv-btn snx-tv-btn-primary" onclick="window.SNXTv.studioScanDurations()" style="width:100%;padding:8px;margin-bottom:6px;">Measure missing media lengths</button>',
+            '<button class="snx-tv-btn" id="snxTvPublicBtn" onclick="window.SNXTv.studioTogglePublic()" style="width:100%;padding:8px;">…</button>',
+            '<div class="snx-tv-status" id="snxTvNetworkStatus"></div>',
+          '</div>',
           '<p style="font-size:12px;color:#5a8aaa;margin:0 0 12px;">Create and manage TV channels.</p>',
           '<div class="snx-tv-create-ch-form">',
             '<label style="font-size:11px;font-weight:700;color:#5a8aaa;letter-spacing:.5px;text-transform:uppercase;">New Channel Name</label>',
@@ -2547,17 +2963,23 @@
       el.addEventListener('loadedmetadata', () => {
         // Duration is now known — update HUD immediately
         _tickHud(el);
+        const curItem = _mediaQueue[_queueIdx];
+        const curIsEl = !!curItem && ((curItem.mediaKind === 'video')
+          ? el === _getVideoEl()
+          : el === _getAudioEl());
+        // Founder's player teaches the library each item's real length so
+        // the shared broadcast clock can include it.
+        if (curIsEl && isFinite(el.duration)) _backfillDuration(curItem, el.duration);
         // If a restore seek is pending for this element, apply it now that
         // the browser knows the track duration and can accept a seek.
         if (_restoreSeekPending) {
-          const item = _mediaQueue[_queueIdx];
-          const isSameEl = (item && item.mediaKind === 'video')
-            ? el === _getVideoEl()
-            : el === _getAudioEl();
+          const item = curItem;
+          const isSameEl = curIsEl;
           if (isSameEl) {
             const seekTo = _restoreSeekTime;
             _restoreSeekPending = false;
             _restoreSeekTime = 0;
+            _restoreSeekMediaId = null;
             if (seekTo > 0 && seekTo < (el.duration || Infinity)) {
               console.log(LOG, 'seeking to saved position', seekTo + 's');
               el.currentTime = seekTo;
@@ -2595,11 +3017,13 @@
         _pbCheckpoint();
       });
       el.addEventListener('ended', () => {
+        if (!_isCurrentEl(el)) return;   // stale event from a replaced item
         _pbStopCheckpoint();
         _setPlayState('ended');
         _advanceQueue();
       });
       el.addEventListener('error', () => {
+        if (!el.getAttribute('src') || !_isCurrentEl(el)) return; // src cleared on purpose / stale
         const err = el.error;
         console.warn(LOG, el.tagName, 'media error',
           err ? 'code=' + err.code + ' ' + err.message : '(unknown)');
@@ -2657,6 +3081,7 @@
     }
 
     _ensurePageDom();
+    _syncClock();
 
     const _open = () => {
       if (_activeChannel && _mediaQueue.length > 0 && !_playing) {
@@ -2698,6 +3123,8 @@
   function _joinTimeline() {
     if (!_activeChannel || _mediaQueue.length === 0) return;
     if (_playing) return; // already playing — nothing to do
+
+    if (_bcApplyTarget('rejoin')) { _playItem(_mediaQueue[_queueIdx]); return; }
 
     const saved  = _pbLoad();
     let   target = null;
@@ -2751,6 +3178,12 @@
 
   function _init() {
     console.log(LOG, 'module loaded', BUILD);
+    // Phones freeze timers in the background — when the viewer comes back,
+    // re-sync the clock and jump to where the station is now.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible' || !_playing) return;
+      _syncClock(true).then(_driftCheck);
+    });
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -2794,6 +3227,13 @@
 
     /* Assign dialog */
     closeAssignDialog: _closeAssignDialog,
+
+    /* Network (shared broadcast) */
+    studioSetupNetwork:   _studioSetupNetwork,
+    studioScanDurations:  _studioScanDurations,
+    studioTogglePublic:   _studioTogglePublic,
+    /* Exposed for diagnostics / tests — pure function, no side effects */
+    _bcTimeline:          _bcTimeline,
 
     /* Channel content tab */
     studioSelectChannelContent: _studioSelectChannelContent,
