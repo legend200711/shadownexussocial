@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-TV-NETWORK-001",
-  "swVersion": "v106",
+  "buildId": "SNS-2026-TV-SUBMIT-001",
+  "swVersion": "v107",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-TV-NETWORK-001: Shadow Nexus TV restored behind a Founder-only switch with a shared 24/7 broadcast clock. Radio, messaging, Live and all other SNS features unchanged."
+  "note": "SNS-2026-TV-SUBMIT-001: Members can submit videos, funny clips and songs to Shadow Nexus TV for Founder review. TV stays behind the Founder-only switch with a shared 24/7 clock. Radio, messaging, Live and all other SNS features unchanged."
 }

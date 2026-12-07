@@ -2684,6 +2684,7 @@
             '<div class="snx-tv-hero-actions">',
               '<button class="snx-tv-watch-btn" onclick="window.SNXTv.showPlayerView()">▶ Watch Now</button>',
               '<button class="snx-tv-guide-btn" onclick="window.SNXTv.toggleGuide()">📋 What\'s On</button>',
+              '<button class="snx-tv-guide-btn" id="snxTvSubmitBtn" onclick="window.SNXTvSubmit && window.SNXTvSubmit.open()">📤 Submit</button>',
             '</div>',
           '</div>',
         '</div>',
