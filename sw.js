@@ -38,8 +38,8 @@
  *   v100
  */
 
-const CACHE_VERSION = 'v107';
-const BUILD_ID      = 'SNS-2026-TV-SUBMIT-001';
+const CACHE_VERSION = 'v108';
+const BUILD_ID      = 'SNS-2026-TV-REVIEW-001';
 const CACHE_NAME    = `shadow-nexus-${CACHE_VERSION}`;
 const MEDIA_CACHE   = `shadow-nexus-media-${CACHE_VERSION}`;
 
@@ -131,6 +131,7 @@ const NETWORK_FIRST_FILES_LAZY = [
   // TV files (lazy-loaded by SNXFeatureLoader on first tvPage visit)
   'snx-tv.js',
   'snx-tv-submit.js',
+  'snx-tv-review.js',
   'snx-tv.css',
   'snx-radio-presence.js',
   'snx-radio-submit.js',
