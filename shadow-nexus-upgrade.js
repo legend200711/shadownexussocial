@@ -658,7 +658,7 @@
       const avStyle = u.avatar ? `background-image:url('${u.avatar}')` : `background:#0B1F3A;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:bold;color:#00AEEF;`;
       const avContent = u.avatar ? '' : (u.displayName||'?')[0].toUpperCase();
       card.innerHTML = `
-        <div class="user-card-avatar" style="${avStyle}" onclick="viewProfile('${u.uid}')">${avContent}<div class="online-pip ${u.status==='online'?'on':''}"></div></div>
+        <div class="user-card-avatar" style="${avStyle}" onclick="viewProfile('${u.uid}')">${avContent}<div class="online-pip ${(window.snxIsUserOnline?window.snxIsUserOnline(u):false)?'on':''}"></div></div>
         <div class="user-card-info">
           <div class="user-card-name" style="cursor:pointer;" onclick="viewProfile('${u.uid}')">${_esc(u.displayName||u.username||'User')}${typeof buildBadgeHtml==='function'?buildBadgeHtml(u.badges||[],u.role||'member'):''}</div>
           <div class="user-card-handle">@${_esc(u.username||'')}</div>

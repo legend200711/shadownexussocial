@@ -92,6 +92,36 @@
 <link rel="dns-prefetch" href="https://pub-1cb8318faddb49f0b2c91fbd098c271f.r2.dev">
 
 <!-- ══════════════════════════════════════════════════════════════
+     REAL PRESENCE — one shared rule for "is this person online?"
+     users/{uid}.status alone is not trustworthy: it stays "online"
+     whenever a tab is killed, a phone sleeps or a connection drops
+     without a clean logout. A user only counts as online when their
+     status is online/away AND their lastSeen heartbeat (refreshed
+     every 2 min while the app is on screen) is under 5 min old.
+     Invisible users always read as offline to others.
+     ══════════════════════════════════════════════════════════════ -->
+<script>
+(function () {
+  'use strict';
+  var FRESH_MS = 5 * 60 * 1000;
+  function _ms(v) {
+    if (typeof v === 'number') return v;
+    if (v && typeof v.toMillis === 'function') return v.toMillis();
+    if (v && typeof v.seconds === 'number') return v.seconds * 1000;
+    return 0;
+  }
+  /* 'online' | 'away' | 'offline' */
+  window.snxPresenceOf = function (u) {
+    if (!u || u.presenceInvisible || u.suspended) return 'offline';
+    if (u.status !== 'online' && u.status !== 'away') return 'offline';
+    if (Date.now() - _ms(u.lastSeen) > FRESH_MS) return 'offline';
+    return u.status;
+  };
+  window.snxIsUserOnline = function (u) { return window.snxPresenceOf(u) === 'online'; };
+  window.SNX_PRESENCE_FRESH_MS = FRESH_MS;
+})();
+</script>
+<!-- ══════════════════════════════════════════════════════════════
      SNX COLD-START BOOTSTRAP — Stage 2A.1
      Runs SYNCHRONOUSLY in <head> before any CSS or script is parsed.
      Makes a single lightweight decision (localStorage + cheap hints)
@@ -12965,6 +12995,32 @@ body.arcade-fs-ios body::after { display:none !important; }
               _rtdbOnDisconnect(_uStatusRef).set({ online: false, live: false, lastSeen: _rtdbServerTimestamp() });
           } catch(_) {}
 
+          // ── Firestore presence heartbeat ──
+          // Other users only see someone as online while users/{uid}.lastSeen is
+          // fresh (see snxPresenceOf in <head>). Refresh it every 2 min while the
+          // app is on screen; when hidden, mark "away" and let it go stale, so a
+          // killed tab / sleeping phone drops off within ~5 min instead of
+          // staying "online" forever.
+          if (!window._snxFsPresenceStarted) {
+              window._snxFsPresenceStarted = true;
+              const _fsBeat = (status) => {
+                  const cu = auth.currentUser;
+                  if (!cu) return;
+                  updateDoc(doc(db, "users", cu.uid), { status, lastSeen: Date.now() }).catch(() => {});
+              };
+              setInterval(() => { if (!document.hidden) _fsBeat("online"); }, 2 * 60 * 1000);
+              document.addEventListener('visibilitychange', () => {
+                  _fsBeat(document.hidden ? "away" : "online");
+              });
+              // pagehide fires reliably on mobile where beforeunload often does not
+              window.addEventListener('pagehide', () => {
+                  const cu = auth.currentUser;
+                  if (cu) { try { updateDoc(doc(db, "users", cu.uid), { status: "offline", lastSeen: Date.now() }); } catch(_) {} }
+              });
+              // Restored from the back/forward cache after pagehide → online again
+              window.addEventListener('pageshow', (e) => { if (e.persisted) _fsBeat("online"); });
+          }
+
           // ── Heartbeat: keep RTDB presence alive every 30 s ──
           // Only start once; subsequent sign-in cycles reuse the existing interval.
           if (!_presenceHeartbeatTimer) {
@@ -13683,31 +13739,45 @@ body.arcade-fs-ios body::after { display:none !important; }
   }
 
   /* ACTIVE DIRECTORY COMPONENT PRESENCE STRIP
-     Queries only online users (where status == 'online') to avoid downloading
-     the entire users collection on every presence change.
+     Shows only people who are REALLY online. users/{uid}.status gets stuck on
+     "online" when a tab is killed or a phone drops its connection, so instead
+     of querying status == 'online' (which fills up with ghosts) we query users
+     whose lastSeen heartbeat is recent, newest first, and keep only those that
+     snxPresenceOf() says are online.
+     - The query cutoff is refreshed every 10 min so the result set stays small.
+     - The strip is re-rendered every 60 s so people who leave drop off even
+       when no snapshot arrives.
      Guard: tear down existing listener before re-creating so we never accumulate
-     duplicate presence snapshots.
-     Stage 2C: limit(50) — the UI renders at most ~30 avatars; downloading the
-     full online set on every presence change is wasteful on 2G/3G. The limit
-     is safe because window._snxOnlineUids is only used to render story-bar rings,
-     not for authoritative presence logic (that lives in RTDB via snx-presence.js). */
+     duplicate presence snapshots. limit(50): the UI renders at most ~30 avatars. */
   function initPresenceStrip() {
       if (presenceUnsubscribe) { presenceUnsubscribe(); presenceUnsubscribe = null; }
-      const q = query(collection(db, "users"), where("status", "==", "online"), limit(50));
-      const unsub = onSnapshot(q, (snap) => {
-          // Collect online users, deduplicate by uid, sort by lastSeen desc
+      let _docs = [];
+      let _snapUnsub = null;
+      const _subscribe = () => {
+          if (_snapUnsub) { _snapUnsub(); _snapUnsub = null; }
+          const cutoff = Date.now() - (window.SNX_PRESENCE_FRESH_MS || 300000);
+          const q = query(collection(db, "users"), where("lastSeen", ">", cutoff), orderBy("lastSeen", "desc"), limit(50));
+          _snapUnsub = onSnapshot(q, (snap) => {
+              _docs = snap.docs.map(d => d.data());
+              _render();
+          }, (err) => console.warn('[SNX presence strip]', err && err.code));
+      };
+      const _resubTimer  = setInterval(_subscribe, 10 * 60 * 1000);
+      const _renderTimer = setInterval(() => _render(), 60 * 1000);
+      const _render = () => {
+          if (!currentUser) return;
+          // Collect really-online users, deduplicate by uid, newest activity first
           const seenUids = new Set();
           const onlineUsers = [];
-          snap.forEach(uDoc => {
-              const u = uDoc.data();
-              if (!u.uid || u.uid === currentUser.uid) return;
+          _docs.forEach(u => {
+              if (!u || !u.uid || u.uid === currentUser.uid) return;
               if (!u.displayName) return; // skip incomplete registrations
+              if (!snxIsUserOnline(u)) return; // stale / away / invisible
               if (seenUids.has(u.uid)) return; // deduplicate
               seenUids.add(u.uid);
               onlineUsers.push(u);
           });
-          // Sort by most recently active (lastSeen field, fallback joinedAt)
-          onlineUsers.sort((a, b) => (b.lastSeen || b.joinedAt || 0) - (a.lastSeen || a.joinedAt || 0));
+          onlineUsers.sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
 
           // Expose online UIDs globally so story bubbles can show green rings
           window._snxOnlineUids = seenUids;
@@ -13765,8 +13835,13 @@ body.arcade-fs-ios body::after { display:none !important; }
           if (onlineCountEl) {
               onlineCountEl.textContent = onlineCount > 0 ? `${onlineCount} online` : '';
           }
-      });
-      return unsub;
+      };
+      _subscribe();
+      return () => {
+          clearInterval(_resubTimer);
+          clearInterval(_renderTimer);
+          if (_snapUnsub) { _snapUnsub(); _snapUnsub = null; }
+      };
   }
 
   /* TIMELINE DYNAMIC TIMELINE STREAM ENGINE WITH MEDIA INTERPRETATION */
@@ -15395,7 +15470,7 @@ body.arcade-fs-ios body::after { display:none !important; }
               : `background:#0B1F3A;display:flex;align-items:center;justify-content:center;font-size:18px;font-weight:bold;color:#00AEEF;`;
           const avatarContent = u.avatar ? '' : (u.displayName||'?')[0].toUpperCase();
           card.innerHTML = `
-            <div class="user-card-avatar" style="${avatarStyle}" data-uid="${u.uid}">${avatarContent}<div class="online-pip ${u.status==='online'?'on':''}"></div></div>
+            <div class="user-card-avatar" style="${avatarStyle}" data-uid="${u.uid}">${avatarContent}<div class="online-pip ${snxIsUserOnline(u)?'on':''}"></div></div>
             <div class="user-card-info">
                 <div class="user-card-name" style="cursor:pointer;display:flex;align-items:center;gap:4px;flex-wrap:wrap;" onclick="viewProfile('${u.uid}')">${escFeed(u.displayName)}${buildBadgeHtml(u.badges||[],u.role||'member')}</div>
                 <div class="user-card-handle">@${escFeed(u.username||'')}</div>
@@ -15731,7 +15806,9 @@ body.arcade-fs-ios body::after { display:none !important; }
           if (!el) return;
           if (s && s.live) {
               el.innerHTML = '<span style="color:#ff3344;font-weight:800;font-size:10px;letter-spacing:0.5px;animation:snxLiveDot 1s ease-in-out infinite;">🔴 LIVE</span>';
-          } else if (s && s.online) {
+          } else if (s && s.online && typeof s.lastSeen === 'number'
+                     && Date.now() - s.lastSeen < (window.SNX_PRESENCE_FRESH_MS || 300000)) {
+              // RTDB heartbeat runs every 30 s — a stale lastSeen means a ghost entry
               el.innerHTML = '<span style="color:#39FF14;font-size:10px;font-weight:600;">🟢 Online</span>';
           } else {
               el.innerHTML = '<span style="color:#6a90b8;font-size:10px;">⚫ Offline</span>';
@@ -16599,7 +16676,7 @@ body.arcade-fs-ios body::after { display:none !important; }
 
           // Online badge
           const onlineBadge = document.getElementById("profileOnlineBadge");
-          if (onlineBadge) onlineBadge.style.display = p.status === 'online' ? 'inline-flex' : 'none';
+          if (onlineBadge) onlineBadge.style.display = snxIsUserOnline(p) ? 'inline-flex' : 'none';
 
           // Joined date
           const joinedEl = document.getElementById("profileJoinedText");
@@ -17498,7 +17575,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                     chatId: d.id, otherUid: othUid,
                     otherName: uInfo.displayName || othUid.substring(0,8),
                     otherAvatar: uInfo.avatar || '',
-                    otherStatus: uInfo.status || 'offline',
+                    otherStatus: snxPresenceOf(uInfo),
                     otherTyping, lastText, lastTs: data.lastMsgTs || 0,
                     unread, pinned, muted, archived, deleted
                 };
@@ -17625,9 +17702,10 @@ body.arcade-fs-ios body::after { display:none !important; }
             const u = uSnap.data();
             const dot = document.getElementById('inboxChatHdrStatus');
             const sub = document.getElementById('inboxChatHdrSub');
-            if (dot) dot.className = 'inbox-chat-hdr-status' + _ibPresenceCls(u.status, false);
-            const statusLabel = u.status === 'online' ? '🟢 Online now' :
-                                u.status === 'away'   ? '🟡 Away'        :
+            const _pres = snxPresenceOf(u);
+            if (dot) dot.className = 'inbox-chat-hdr-status' + _ibPresenceCls(_pres, false);
+            const statusLabel = _pres === 'online' ? '🟢 Online now' :
+                                _pres === 'away'   ? '🟡 Away'        :
                                 `Last seen ${_ibFmt(u.lastSeen||0) || 'a while ago'}`;
             if (sub) sub.textContent = statusLabel;
         });
@@ -17677,8 +17755,9 @@ body.arcade-fs-ios body::after { display:none !important; }
         const subEl  = document.getElementById('inboxChatHdrSub');
         const avEl   = document.getElementById('inboxChatHdrAvatar');
         if (nameEl) nameEl.textContent = uData.displayName || tgtUid.substring(0,8);
-        const statusLabel = uData.status === 'online' ? '🟢 Online now' :
-                            uData.status === 'away'   ? '🟡 Away'        :
+        const _pres = snxPresenceOf(uData);
+        const statusLabel = _pres === 'online' ? '🟢 Online now' :
+                            _pres === 'away'   ? '🟡 Away'        :
                             (uData.mood || '⚫ Offline');
         if (subEl) subEl.textContent = statusLabel;
         if (avEl) {
@@ -17690,7 +17769,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                 avEl.style.backgroundImage = 'none';
                 avEl.insertAdjacentText('afterbegin', (uData.displayName||'?')[0].toUpperCase());
             }
-            if (dot) dot.className = 'inbox-chat-hdr-status' + _ibPresenceCls(uData.status, false);
+            if (dot) dot.className = 'inbox-chat-hdr-status' + _ibPresenceCls(snxPresenceOf(uData), false);
         }
     }
 
@@ -18256,12 +18335,13 @@ body.arcade-fs-ios body::after { display:none !important; }
                     const esc = _ibEsc;
                     const avatarStyle = u.avatar ? `background-image:url('${esc(u.avatar)}');background-size:cover;` : '';
                     const initial = (u.displayName||'?')[0].toUpperCase();
-                    const presenceCls = u.status === 'online' ? ' online' : u.status === 'away' ? ' away' : '';
+                    const _pres = snxPresenceOf(u);
+                    const presenceCls = _pres === 'online' ? ' online' : _pres === 'away' ? ' away' : '';
                     return `<div class="inbox-nm-user-row" onclick="inboxNmSelectUser('${esc(u.uid)}')">
                         <div class="inbox-nm-avatar" style="${avatarStyle}">${u.avatar ? '' : esc(initial)}<div class="inbox-nm-status-dot${presenceCls}"></div></div>
                         <div class="inbox-nm-info">
                             <div class="inbox-nm-name">${esc(u.displayName||'Unknown')}</div>
-                            <div class="inbox-nm-handle">@${esc(u.username||u.uid.substring(0,8))} · ${u.status === 'online' ? '🟢 Online' : u.status === 'away' ? '🟡 Away' : '⚫ Offline'}</div>
+                            <div class="inbox-nm-handle">@${esc(u.username||u.uid.substring(0,8))} · ${_pres === 'online' ? '🟢 Online' : _pres === 'away' ? '🟡 Away' : '⚫ Offline'}</div>
                         </div>
                     </div>`;
                 }).join('');
@@ -19241,7 +19321,7 @@ body.arcade-fs-ios body::after { display:none !important; }
       window._ipcModalUid = targetUid;
 
       if (nameEl)  nameEl.innerHTML = escapeHtml(_m_tgtData.displayName || 'User') + buildBadgeHtml(_m_tgtData.badges||[], _m_tgtData.role||'member') + buildMoodChipHtml(_m_tgtData.profileCustom?.moodType || '', _m_tgtData.profileCustom?.moodValue || '');
-      if (subEl)   subEl.textContent  = _m_tgtData.status === 'online' ? '🟢 Online now' : (_m_tgtData.mood || '⚫ Offline');
+      if (subEl)   subEl.textContent  = snxIsUserOnline(_m_tgtData) ? '🟢 Online now' : (_m_tgtData.mood || '⚫ Offline');
 
       if (avatarEl) {
           // Clear any previous initial / background from the last conversation
@@ -19261,7 +19341,7 @@ body.arcade-fs-ios body::after { display:none !important; }
       _m_stUnsub = onSnapshot(doc(db, 'users', capturedTgtUid), uSnap => {
           if (_m_chId !== capturedChId || !uSnap.exists()) return;
           const u    = uSnap.data();
-          const isOn = u.status === 'online';
+          const isOn = snxIsUserOnline(u);
           const dot  = document.getElementById('ipcModalStatusDot');
           const sub  = document.getElementById('ipcModalSub');
           if (dot) dot.className = 'ipc-modal-status-dot' + (isOn ? ' online' : '');
@@ -20133,20 +20213,20 @@ body.arcade-fs-ios body::after { display:none !important; }
               if (u.uid === currentUser.uid) return;
               users.push(u);
           });
-          if (filterMode==='online')        users = users.filter(u=>u.status==='online');
+          if (filterMode==='online')        users = users.filter(u=>snxIsUserOnline(u));
           if (filterMode==='suspended')     users = users.filter(u=>u.suspended);
           if (filterMode==='founder')       users = users.filter(u=>u.role==='founder');
           if (filterMode==='moderator')     users = users.filter(u=>u.role==='moderator');
           if (filterMode==='administrator') users = users.filter(u=>u.role==='administrator');
           if (filter) users = users.filter(u=>(u.displayName||'').toLowerCase().includes(filter)||(u.username||'').toLowerCase().includes(filter));
-          users.sort((a,b)=>{ if(a.status==='online'&&b.status!=='online')return -1; if(b.status==='online'&&a.status!=='online')return 1; return(a.displayName||'').localeCompare(b.displayName||''); });
+          users.sort((a,b)=>{ const _ao=snxIsUserOnline(a),_bo=snxIsUserOnline(b); if(_ao&&!_bo)return -1; if(_bo&&!_ao)return 1; return(a.displayName||'').localeCompare(b.displayName||''); });
 
           // Update dashboard stats
           const allUsers = snap.docs.map(d=>d.data()).filter(u=>u.uid&&u.displayName);
           const todayMs  = new Date(new Date().setHours(0,0,0,0)).getTime();
           const _s = (id,v)=>{ const el=document.getElementById(id); if(el)el.textContent=v; };
           _s('adminStatTotal',   allUsers.length);
-          _s('adminStatOnline',  allUsers.filter(u=>u.status==='online').length);
+          _s('adminStatOnline',  allUsers.filter(u=>snxIsUserOnline(u)).length);
           _s('adminStatBadged',  allUsers.filter(u=>(u.badges||[]).length>0).length);
           _s('adminStatNewToday',allUsers.filter(u=>u.joinedAt&&u.joinedAt>=todayMs).length);
           try{ const ps=await getDocs(query(collection(db,'posts'),where('createdAt','>=',todayMs))); if(_myVersion===window._adminRenderVersion&&_isAdminPageActive())_s('adminStatPosts',ps.size); }catch(_){}
@@ -20164,10 +20244,10 @@ body.arcade-fs-ios body::after { display:none !important; }
               av.className='admin-user-avatar';
               if(u.avatar)av.style.backgroundImage=`url('${u.avatar}')`;
               else av.textContent=(u.displayName||'?')[0].toUpperCase();
-              if(u.status==='online'){av.style.borderColor='rgba(0,255,136,0.75)';av.style.boxShadow='0 0 10px rgba(0,255,136,0.45)';}
+              if(snxIsUserOnline(u)){av.style.borderColor='rgba(0,255,136,0.75)';av.style.boxShadow='0 0 10px rgba(0,255,136,0.45)';}
               const info = document.createElement('div'); info.className='admin-user-info';
               const joined=u.joinedAt?new Date(u.joinedAt).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'}):'—';
-              const statusTag=u.suspended?'<span style="color:#ff4466;font-size:10px;margin-left:6px;">🚫 Suspended</span>':u.status==='online'?'<span style="color:#39FF14;font-size:10px;margin-left:6px;">● Online</span>':'';
+              const statusTag=u.suspended?'<span style="color:#ff4466;font-size:10px;margin-left:6px;">🚫 Suspended</span>':snxIsUserOnline(u)?'<span style="color:#39FF14;font-size:10px;margin-left:6px;">● Online</span>':'';
               const nameRow=document.createElement('div');
               nameRow.style.cssText='display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:2px;';
               nameRow.innerHTML=`<span class="admin-user-name">${escFeed(u.displayName)}</span>${buildBadgeHtml(u.badges||[],u.role||'member')}${statusTag}`;
@@ -20886,9 +20966,9 @@ body.arcade-fs-ios body::after { display:none !important; }
               const card = document.createElement('div'); card.className = 'profile-fl-card';
               const avStyle = u.avatar ? `background-image:url('${u.avatar}');background-size:cover;background-position:center;` : '';
               const avLetter = u.avatar ? '' : escFeed((u.displayName||u.username||'?')[0].toUpperCase());
-              const onlineDot = u.status === 'online'
+              const onlineDot = snxIsUserOnline(u)
                   ? '<div style="position:absolute;bottom:2px;right:2px;width:9px;height:9px;border-radius:50%;background:#39FF14;border:2px solid #0d2444;box-shadow:0 0 6px rgba(57,255,20,0.8);"></div>' : '';
-              const onlineLabel = u.status === 'online' ? '<span style="color:#39FF14;font-size:10px;margin-left:4px;">● Online</span>' : '';
+              const onlineLabel = snxIsUserOnline(u) ? '<span style="color:#39FF14;font-size:10px;margin-left:4px;">● Online</span>' : '';
               card.innerHTML = `
                   <div class="profile-fl-avatar" style="${avStyle}position:relative;" onclick="viewProfile('${u.uid}')" title="View profile" data-uid="${u.uid}">${avLetter}${onlineDot}</div>
                   <div class="profile-fl-meta" onclick="viewProfile('${u.uid}')">
@@ -20963,9 +21043,9 @@ body.arcade-fs-ios body::after { display:none !important; }
               const card = document.createElement('div'); card.className = 'profile-fl-card';
               const avStyle = u.avatar ? `background-image:url('${u.avatar}');background-size:cover;background-position:center;` : '';
               const avLetter = u.avatar ? '' : escFeed((u.displayName||u.username||'?')[0].toUpperCase());
-              const onlineDot = u.status === 'online'
+              const onlineDot = snxIsUserOnline(u)
                   ? '<div style="position:absolute;bottom:2px;right:2px;width:9px;height:9px;border-radius:50%;background:#39FF14;border:2px solid #0d2444;box-shadow:0 0 6px rgba(57,255,20,0.8);"></div>' : '';
-              const onlineLabel = u.status === 'online' ? '<span style="color:#39FF14;font-size:10px;margin-left:4px;">● Online</span>' : '';
+              const onlineLabel = snxIsUserOnline(u) ? '<span style="color:#39FF14;font-size:10px;margin-left:4px;">● Online</span>' : '';
               card.innerHTML = `
                   <div class="profile-fl-avatar" style="${avStyle}position:relative;" onclick="viewProfile('${u.uid}')" title="View profile" data-uid="${u.uid}">${avLetter}${onlineDot}</div>
                   <div class="profile-fl-meta" onclick="viewProfile('${u.uid}')">
@@ -25927,7 +26007,7 @@ function _supportStopCanvas() {
           const users = usersSnap.docs.map(d=>d.data()).filter(u=>u.uid&&u.displayName);
           const _s = (id,v) => { const el=document.getElementById(id); if(el)el.textContent=v; };
           _s('admStatTotal',    users.length);
-          _s('admStatOnline',   users.filter(u=>u.status==='online').length);
+          _s('admStatOnline',   users.filter(u=>snxIsUserOnline(u)).length);
           _s('admStatSuspended',users.filter(u=>u.suspended).length);
           try {
               const rSnap = await getDocs(query(collection(db,'reports'),where('status','==','open')));
@@ -25958,7 +26038,7 @@ function _supportStopCanvas() {
           let users = snap.docs.map(d=>d.data()).filter(u=>u.uid&&u.displayName&&u.uid!==window._snxCurrentUser?.uid);
           // Never allow operating on founder accounts
           users = users.filter(u=>u.role !== 'founder');
-          if (filt === 'online')    users = users.filter(u=>u.status==='online');
+          if (filt === 'online')    users = users.filter(u=>snxIsUserOnline(u));
           if (filt === 'suspended') users = users.filter(u=>u.suspended);
           if (q_str) users = users.filter(u=>(u.displayName||'').toLowerCase().includes(q_str)||(u.username||'').toLowerCase().includes(q_str));
           users.sort((a,b)=>(a.displayName||'').localeCompare(b.displayName||''));
