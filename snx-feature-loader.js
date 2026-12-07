@@ -133,6 +133,19 @@
       _alreadyInPage: true   // all code already parsed at startup (inline)
     },
 
+    // ── Shadow Nexus TV (24/7 network)
+    // snx-tv.css provides styles; snx-tv.js exposes window.SNXTv and self-initialises.
+    // Both load only when the user navigates to tvPage.
+    tv: {
+      label: 'TV',
+      css:  ['snx-tv.css?v=SNS-2026-TV-NETWORK-001'],
+      scripts: [
+        'snx-tv.js?v=SNS-2026-TV-NETWORK-001'
+      ],
+      esModules: [],
+      init: null  // SNXTv.pageOpen() is called by navTo() after the feature loads
+    },
+
   };
 
   /* ─────────────────────────────────────────────────────────────────────────

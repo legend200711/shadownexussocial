@@ -1752,7 +1752,9 @@ async function handleTurnCredentials(request, env, cors, sec) {
 // ══════════════════════════════════════════════════════════════════════════════
 
 // Firestore project ID — used to build REST URLs
-const FIRESTORE_PROJECT_ID = 'shadownexussocial';
+// Must be the Firebase project the site actually uses (index.html / firebase-config.js).
+// It was 'shadownexussocial', so every Founder lookup hit the wrong project.
+const FIRESTORE_PROJECT_ID = 'horr-a08f4';
 const BROADCAST_COLLECTION = 'broadcastDestinations';
 
 // Mask a stream key — show only last 4 characters, rest as ****
@@ -1803,10 +1805,11 @@ async function _requireFounder(request, env) {
     headers: { 'Authorization': authHeader }
   }).catch(() => null);
   if (!userRes || !userRes.ok) {
-    // If we can't read the user doc, fall back to UID allow-list
-    // (Firestore rule isFounderEmail checks token email — we trust the token)
-    // We still proceed: the Firestore security rules are the final gate.
-    return uid;
+    // FAIL CLOSED. This used to `return uid` here, which let ANY signed-in
+    // user through whenever the lookup failed (it always failed, because the
+    // project ID pointed at the wrong Firebase project). R2 writes/deletes
+    // done by the Worker are NOT protected by Firestore rules.
+    throw Object.assign(new Error('Forbidden: could not verify Founder role'), { status: 403 });
   }
   const userData = await userRes.json().catch(() => ({}));
   const role = userData?.fields?.role?.stringValue || '';
