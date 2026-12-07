@@ -1638,6 +1638,7 @@
     if (tab === 'library') _renderLibrary();
     if (tab === 'channels') _renderStudioChannelList();
     if (tab === 'channel-content') _renderChContentChannelPicker();
+    if (tab === 'submissions' && global.SNXTvReview) global.SNXTvReview.mount(_el('snxTvReviewRoot'));
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -2803,6 +2804,7 @@
           '<button class="snx-tv-studio-tab active" data-tab="library" onclick="window.SNXTv.switchStudioTab(\'library\')">📚 Media Library</button>',
           '<button class="snx-tv-studio-tab" data-tab="channel-content" onclick="window.SNXTv.switchStudioTab(\'channel-content\')">📋 Channel Content</button>',
           '<button class="snx-tv-studio-tab" data-tab="channels" onclick="window.SNXTv.switchStudioTab(\'channels\')">📺 Channels</button>',
+          '<button class="snx-tv-studio-tab" data-tab="submissions" onclick="window.SNXTv.switchStudioTab(\'submissions\')">📥 Submissions <span id="snxTvReviewBadge" style="display:none;background:#ff4d6d;color:#fff;border-radius:9px;padding:1px 7px;font-size:11px;margin-left:4px;"></span></button>',
         '</div>',
 
         /* ══ MEDIA LIBRARY PANE ══ */
@@ -2872,6 +2874,11 @@
           '<p style="font-size:11px;color:#4a7a9a;margin:14px 0 8px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;">Your Channels</p>',
           '<ul class="snx-tv-ch-list" id="snxTvStudioChList"></ul>',
           '<div class="snx-tv-status" id="snxTvDeleteChStatus"></div>',
+        '</div>',
+
+        /* ══ SUBMISSIONS (Founder Approval Studio — snx-tv-review.js) ══ */
+        '<div class="snx-tv-studio-pane" data-pane="submissions">',
+          '<div id="snxTvReviewRoot"><div style="color:#4a7a9a;font-size:13px;">Loading…</div></div>',
         '</div>',
 
       '</div>', /* end studio panel */
@@ -3098,6 +3105,7 @@
         _showStudioBar();
         _subscribeLibrary();
         _subscribeAllChItems();
+        if (global.SNXTvReview) global.SNXTvReview.startBadge();
       } else {
         _hideStudioBar();
       }
@@ -3235,6 +3243,7 @@
     studioTogglePublic:   _studioTogglePublic,
     /* Exposed for diagnostics / tests — pure function, no side effects */
     _bcTimeline:          _bcTimeline,
+    _serverNow:           _serverNow,
 
     /* Channel content tab */
     studioSelectChannelContent: _studioSelectChannelContent,
