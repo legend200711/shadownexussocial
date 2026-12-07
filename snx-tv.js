@@ -587,7 +587,12 @@
         _renderHomeChannels();
         _renderStudioChannelList();
         _renderChContentChannelPicker();
-        if (!_activeChannel && _channels.length > 0) {
+        if (_pendingChannelId && _channels.some(c => c.id === _pendingChannelId)) {
+          // Opened from outside TV (e.g. a creator's profile) — go to that channel
+          const id = _pendingChannelId;
+          _pendingChannelId = null;
+          _watchChannel(id);
+        } else if (!_activeChannel && _channels.length > 0) {
           _selectChannel(_channels[0].id, true);
         }
       } catch (e) {
@@ -1038,6 +1043,15 @@
   function _hideVisualizer() {
     const canvas = _el('snxTvVisualizer');
     if (canvas) canvas.classList.remove('active');
+    // Clear the audio caption too — otherwise the last song's title/artist
+    // stays on top of the next video.
+    const overlay = _el('snxTvVizOverlay');
+    if (overlay) {
+      const t = overlay.querySelector('.snx-tv-viz-title');
+      const a = overlay.querySelector('.snx-tv-viz-artist');
+      if (t) t.textContent = '';
+      if (a) a.textContent = '';
+    }
     _stopVizAnimation();
     _clearImageItem();
   }
@@ -1286,6 +1300,7 @@
       npSub.textContent = [artist, durStr].filter(Boolean).join(' · ');
     }
     if (npChannel && _activeChannel) npChannel.textContent = _activeChannel.name;
+    _renderCredit(item);
     if (npArt) {
       const art = item.artworkUrl || (_activeChannel && _activeChannel.artworkUrl) || '';
       if (art) {
@@ -1297,6 +1312,34 @@
       }
     }
     _updateHomeHero(item);
+  }
+
+  /**
+   * Creator credit chip under the title: avatar + "by @username".
+   * Tapping it stops TV and opens the creator's profile.
+   */
+  function _renderCredit(item) {
+    const el = _el('snxTvNpCredit');
+    if (!el) return;
+    if (!item || !item.creatorUid) { el.style.display = 'none'; el.innerHTML = ''; el.onclick = null; return; }
+    const handle = item.creatorUsername ? '@' + item.creatorUsername : (item.creatorName || 'a Shadow Nexus creator');
+    // Only plain https URLs with no characters that could break out of url("…")
+    const av = /^https:\/\/[^\s"'()<>\\]+$/i.test(item.creatorAvatar || '') ? item.creatorAvatar : '';
+    el.innerHTML =
+      (av
+        ? '<span style="width:22px;height:22px;border-radius:50%;flex:0 0 auto;background:#0b2238 center/cover no-repeat;background-image:url(&quot;' + _esc(av) + '&quot;);"></span>'
+        : '<span style="width:22px;height:22px;border-radius:50%;flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;background:#0b2238;">👤</span>') +
+      '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">by ' + _esc(handle) + '</span>';
+    el.setAttribute('aria-label', 'Open the profile of ' + handle);
+    el.style.display = 'inline-flex';
+    el.onclick = () => _openCreator(item.creatorUid);
+  }
+
+  function _openCreator(uid) {
+    if (!uid || typeof global.viewProfile !== 'function') return;
+    // viewProfile() switches pages directly (not via navTo), so stop TV first
+    _pageLeave();
+    global.viewProfile(uid);
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -1565,6 +1608,18 @@
   function _watchChannel(channelId) {
     _selectChannel(channelId, false);
     _showPlayerView();
+  }
+
+  /**
+   * openChannel — safe entry from outside the TV page (profiles, links).
+   * If the channel list has not arrived yet, remember the id and open it as
+   * soon as it does (instead of auto-selecting the first channel).
+   */
+  let _pendingChannelId = null;
+  function _openChannel(channelId) {
+    if (!channelId) return;
+    if (_channels.some(c => c.id === channelId)) { _pendingChannelId = null; _watchChannel(channelId); }
+    else _pendingChannelId = channelId;
   }
 
   /**
@@ -2764,6 +2819,7 @@
           '<div class="snx-tv-np-info">',
             '<div class="snx-tv-np-title" id="snxTvNpTitle">Loading…</div>',
             '<div class="snx-tv-np-sub"   id="snxTvNpSub"></div>',
+            '<button type="button" class="snx-tv-np-credit" id="snxTvNpCredit" style="display:none;align-items:center;gap:6px;margin-top:4px;padding:3px 10px 3px 3px;border-radius:999px;border:1px solid rgba(0,174,239,.35);background:rgba(0,174,239,.08);color:#8fd8ff;font-size:12px;font-weight:700;cursor:pointer;max-width:100%;"></button>',
           '</div>',
           '<div class="snx-tv-np-channel" id="snxTvNpChannel"></div>',
         '</div>',
@@ -3210,6 +3266,8 @@
     /* Viewer navigation */
     selectChannel:  _selectChannel,
     watchChannel:   _watchChannel,
+    openChannel:    _openChannel,
+    openCreator:    _openCreator,
     showHomeView:   _showHomeView,
     showPlayerView: _showPlayerView,
     toggleGuide:    _toggleGuide,
