@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-TV-SCHEDULE-001",
-  "swVersion": "v111",
+  "buildId": "SNS-2026-TV-LIVE-001",
+  "swVersion": "v112",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-TV-SCHEDULE-001: Shadow Nexus TV scheduling — Founder premieres (a set item on a channel at a set time, for every viewer at once), real clock times in What's On, and Founder channel edits (add / remove / reorder) no longer make viewers jump. TV stays behind the Founder-only switch."
+  "note": "SNS-2026-TV-LIVE-001: Shadow Nexus TV can feature a broadcast from Shadow Nexus Live on a channel — viewers see a 🔴 LIVE NOW banner and tap to watch it in Live (live.js unchanged). TV stays behind the Founder-only switch."
 }

@@ -38,8 +38,8 @@
  *   v100
  */
 
-const CACHE_VERSION = 'v111';
-const BUILD_ID      = 'SNS-2026-TV-SCHEDULE-001';
+const CACHE_VERSION = 'v112';
+const BUILD_ID      = 'SNS-2026-TV-LIVE-001';
 const CACHE_NAME    = `shadow-nexus-${CACHE_VERSION}`;
 const MEDIA_CACHE   = `shadow-nexus-media-${CACHE_VERSION}`;
 
@@ -133,6 +133,7 @@ const NETWORK_FIRST_FILES_LAZY = [
   'snx-tv-submit.js',
   'snx-tv-review.js',
   'snx-tv-schedule.js',
+  'snx-tv-live.js',
   'snx-tv-credit.js',
   'snx-tv.css',
   'snx-radio-presence.js',

@@ -30,7 +30,7 @@
      CONSTANTS
   ════════════════════════════════════════════════════════════ */
 
-  const BUILD  = 'SNS-2026-TV-SCHEDULE-001';
+  const BUILD  = 'SNS-2026-TV-LIVE-001';
   const WORKER = 'https://yellow-term-11e6.nthntjrn.workers.dev';
   const LOG    = '[SNX-TV]';
 
@@ -773,7 +773,7 @@
         _channels.sort((a, b) => (a.order || 0) - (b.order || 0));
         if (_activeChannel) {
           const fresh = _channels.find(c => c.id === _activeChannel.id);
-          if (fresh) _activeChannel = fresh;
+          if (fresh) { _activeChannel = fresh; _liveHook(); }
         }
         _renderGuide();
         _renderHomeChannels();
@@ -971,6 +971,12 @@
 
     _subscribeChannelItems(channelId);
     _subscribePremieres(channelId);
+    _liveHook();
+  }
+
+  /** Featured live broadcast for the active channel (snx-tv-live.js). */
+  function _liveHook() {
+    try { if (global.SNXTvLive) global.SNXTvLive.setChannel(_activeChannel); } catch (_) {}
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -1946,6 +1952,7 @@
     if (tab === 'channel-content') _renderChContentChannelPicker();
     if (tab === 'submissions' && global.SNXTvReview) global.SNXTvReview.mount(_el('snxTvReviewRoot'));
     if (tab === 'schedule' && global.SNXTvSchedule) global.SNXTvSchedule.mount(_el('snxTvScheduleRoot'));
+    if (tab === 'live' && global.SNXTvLive) global.SNXTvLive.mount(_el('snxTvLiveRoot'));
   }
 
   /* ════════════════════════════════════════════════════════════
@@ -3109,6 +3116,7 @@
             '<div class="snx-tv-np-title" id="snxTvNpTitle">Loading…</div>',
             '<div class="snx-tv-np-sub"   id="snxTvNpSub"></div>',
             '<div id="snxTvPremiereBanner" style="display:none;margin-top:4px;font-size:12px;color:#e6f5ff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></div>',
+            '<div id="snxTvLiveBanner" style="display:none;"></div>',
             '<button type="button" class="snx-tv-np-credit" id="snxTvNpCredit" style="display:none;align-items:center;gap:6px;margin-top:4px;padding:3px 10px 3px 3px;border-radius:999px;border:1px solid rgba(0,174,239,.35);background:rgba(0,174,239,.08);color:#8fd8ff;font-size:12px;font-weight:700;cursor:pointer;max-width:100%;"></button>',
           '</div>',
           '<div class="snx-tv-np-channel" id="snxTvNpChannel"></div>',
@@ -3153,6 +3161,7 @@
           '<button class="snx-tv-studio-tab" data-tab="channels" onclick="window.SNXTv.switchStudioTab(\'channels\')">📺 Channels</button>',
           '<button class="snx-tv-studio-tab" data-tab="submissions" onclick="window.SNXTv.switchStudioTab(\'submissions\')">📥 Submissions <span id="snxTvReviewBadge" style="display:none;background:#ff4d6d;color:#fff;border-radius:9px;padding:1px 7px;font-size:11px;margin-left:4px;"></span></button>',
           '<button class="snx-tv-studio-tab" data-tab="schedule" onclick="window.SNXTv.switchStudioTab(\'schedule\')">🗓 Schedule</button>',
+          '<button class="snx-tv-studio-tab" data-tab="live" onclick="window.SNXTv.switchStudioTab(\'live\')">🔴 Live</button>',
         '</div>',
 
         /* ══ MEDIA LIBRARY PANE ══ */
@@ -3232,6 +3241,11 @@
         /* ══ SCHEDULE (premieres — snx-tv-schedule.js) ══ */
         '<div class="snx-tv-studio-pane" data-pane="schedule">',
           '<div id="snxTvScheduleRoot"><div style="color:#4a7a9a;font-size:13px;">Loading…</div></div>',
+        '</div>',
+
+        /* ══ LIVE (feature a live broadcast — snx-tv-live.js) ══ */
+        '<div class="snx-tv-studio-pane" data-pane="live">',
+          '<div id="snxTvLiveRoot"><div style="color:#4a7a9a;font-size:13px;">Loading…</div></div>',
         '</div>',
 
       '</div>', /* end studio panel */
@@ -3450,6 +3464,7 @@
         // the station timeline rather than rebuilding all subscriptions.
         // This is equivalent to Radio's pageEnter() → _joinTimeline().
         console.log(LOG, 'pageOpen — viewer returning to', _activeChannel.name, ', re-joining timeline');
+        _liveHook();
         _joinTimeline();
         return;
       }
@@ -3518,6 +3533,7 @@
     _pbStopCheckpoint();
     _stopPlayback();
     _stopVizAnimation();
+    try { if (global.SNXTvLive) global.SNXTvLive.setChannel(null); } catch (_) {}
     console.log(LOG, 'pageLeave — local playback stopped, station state preserved in localStorage');
   }
 
