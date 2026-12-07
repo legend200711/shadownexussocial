@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-TV-LIVE-001",
-  "swVersion": "v112",
+  "buildId": "SNS-2026-TV-QUIET-001",
+  "swVersion": "v113",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-TV-LIVE-001: Shadow Nexus TV can feature a broadcast from Shadow Nexus Live on a channel — viewers see a 🔴 LIVE NOW banner and tap to watch it in Live (live.js unchanged). TV stays behind the Founder-only switch."
+  "note": "SNS-2026-TV-QUIET-001: The TV home screen is silent — nothing plays until you press Watch; Back to the home screen stops sound."
 }

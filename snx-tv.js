@@ -30,7 +30,7 @@
      CONSTANTS
   ════════════════════════════════════════════════════════════ */
 
-  const BUILD  = 'SNS-2026-TV-LIVE-001';
+  const BUILD  = 'SNS-2026-TV-QUIET-001';
   const WORKER = 'https://yellow-term-11e6.nthntjrn.workers.dev';
   const LOG    = '[SNX-TV]';
 
@@ -918,6 +918,8 @@
   function _onMediaQueueUpdated() {
     if (_mediaQueue.length === 0) { _showWaiting(); return; }
     _clearWaiting();
+    // Nothing plays on the TV home screen — only in the player view
+    if (_tvView !== 'player') return;
     if (!_playing) {
       // Shared broadcast clock first — every viewer lands on the same moment.
       if (_bcApplyTarget('join')) { _playItem(_curItem()); return; }
@@ -1835,6 +1837,13 @@
 
   function _showHomeView() {
     _tvView = 'home';
+    // Leaving the player: stop sound (the broadcast keeps going on the
+    // shared clock, so Watch rejoins at the live position)
+    if (_playing || _advanceTimer) {
+      _pbCheckpoint();
+      _pbStopCheckpoint();
+      _stopPlayback();
+    }
     const hv = _el('snxTvHomeView');
     const pv = _el('snxTvPlayerView');
     if (hv) hv.style.display = '';
@@ -3500,6 +3509,7 @@
   function _joinTimeline() {
     if (!_activeChannel || _mediaQueue.length === 0) return;
     if (_playing) return; // already playing — nothing to do
+    if (_tvView !== 'player') return; // the home screen stays silent
 
     if (_bcApplyTarget('rejoin')) { _playItem(_curItem()); return; }
 
