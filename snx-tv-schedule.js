@@ -244,10 +244,12 @@
     if (!uid || !me || uid === me.uid) return;
     try {
       const { collection, addDoc, serverTimestamp } = _fs();
-      await addDoc(collection(_db(), 'notifications', uid, 'items'), {
+      const ref = await addDoc(collection(_db(), 'notifications', uid, 'items'), {
         recipientUid: uid, actorUid: me.uid, fromUid: me.uid, type: 'system',
         fromName: 'Shadow Nexus TV', fromAvatar: '', read: false, createdAt: serverTimestamp(), body,
       });
+      // Device push (PUSH-001) — background, never blocks scheduling.
+      if (ref && typeof global.snxPushSend === 'function') global.snxPushSend(uid, ref.id);
     } catch (e) { console.warn(LOG, 'notify failed', e && e.message); }
   }
 

@@ -470,7 +470,7 @@
     if (!s.submitterUid || !me || s.submitterUid === me.uid) return;
     try {
       const { collection, addDoc, serverTimestamp } = _fs();
-      await addDoc(collection(_db(), 'notifications', s.submitterUid, 'items'), {
+      const ref = await addDoc(collection(_db(), 'notifications', s.submitterUid, 'items'), {
         recipientUid: s.submitterUid,
         actorUid:     me.uid,
         fromUid:      me.uid,
@@ -481,6 +481,8 @@
         createdAt:    serverTimestamp(),
         body,
       });
+      // Device push (PUSH-001) — background, never blocks the review.
+      if (ref && typeof global.snxPushSend === 'function') global.snxPushSend(s.submitterUid, ref.id);
     } catch (e) { console.warn(LOG, 'notify failed', e && e.message); }
   }
 

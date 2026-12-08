@@ -2395,6 +2395,367 @@ async function handleTvDeleteMedia(request, env, cors, sec) {
 
 
 
+// ═════════════════════════════════════════════════════════════════════════════
+// ── PUSH NOTIFICATIONS (BUILD SNS-2026-PUSH-001) ─────────────────────────────
+// Real device pushes via Firebase Cloud Messaging (HTTP v1).
+//
+//   POST /push/notify  { targetUid, notifId }   Authorization: Bearer <idToken>
+//     Sends one push for an in-app notification the CALLER just created at
+//     notifications/{targetUid}/items/{notifId}. The worker reads that doc
+//     itself (service account), so the text is never taken from the request.
+//     Checks: caller is the doc's actor, doc is < 5 min old, not pushed yet,
+//     target has not blocked the caller, target's notifPrefs allow the type.
+//
+//   POST /push/test    {}                          Authorization: Bearer <idToken>
+//     Sends a test push to the caller's own devices.
+//
+// Needs ONE secret: FCM_SERVICE_ACCOUNT = the Firebase service-account JSON
+//   npx wrangler secret put FCM_SERVICE_ACCOUNT < service-account.json
+// Without it both endpoints answer 503 { configured:false } and the app keeps
+// using its old in-app queue — nothing breaks.
+// ═════════════════════════════════════════════════════════════════════════════
+
+const PUSH_MAX_AGE_MS   = 5 * 60 * 1000;
+const PUSH_RATE_PER_MIN = 120;     // per caller, per worker isolate
+const PUSH_TEST_PER_MIN = 3;
+const _pushRate = new Map();       // uid → [timestamps]
+let   _gTokenCache = null;         // { token, exp, email }
+
+function _pushJson(obj, status, cors, sec) {
+  return new Response(JSON.stringify(obj), {
+    status: status || 200, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }),
+  });
+}
+
+function _pushRateOk(key, limit) {
+  const now = Date.now();
+  const arr = (_pushRate.get(key) || []).filter(t => now - t < 60000);
+  if (arr.length >= limit) { _pushRate.set(key, arr); return false; }
+  arr.push(now); _pushRate.set(key, arr);
+  if (_pushRate.size > 5000) _pushRate.clear();
+  return true;
+}
+
+function _pushServiceAccount(env) {
+  // Same Firebase service-account key serves push and admin actions.
+  const raw = env.FCM_SERVICE_ACCOUNT || env.FIREBASE_SERVICE_ACCOUNT;
+  if (!raw) return null;
+  try {
+    const sa = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!sa.client_email || !sa.private_key) return null;
+    return sa;
+  } catch (_) { return null; }
+}
+
+function _b64url(bytes) {
+  let s = '';
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < arr.length; i++) s += String.fromCharCode(arr[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function _b64urlStr(str) { return _b64url(new TextEncoder().encode(str)); }
+
+// Google OAuth access token from the service account (JWT bearer grant, RS256).
+async function _googleAccessToken(env) {
+  const sa = _pushServiceAccount(env);
+  if (!sa) throw Object.assign(new Error('Push not configured'), { status: 503, configured: false });
+  const now = Math.floor(Date.now() / 1000);
+  if (_gTokenCache && _gTokenCache.email === sa.client_email && _gTokenCache.exp - 60 > now) return _gTokenCache.token;
+
+  const pem = String(sa.private_key).replace(/\\n/g, '\n')
+    .replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s+/g, '');
+  const der = Uint8Array.from(atob(pem), c => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey('pkcs8', der.buffer,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+  const header = _b64urlStr(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claims = _b64urlStr(JSON.stringify({
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now, exp: now + 3600,
+  }));
+  const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(header + '.' + claims));
+  const jwt = header + '.' + claims + '.' + _b64url(sig);
+
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + jwt,
+  }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : {};
+  if (!res || !res.ok || !data.access_token) {
+    throw Object.assign(new Error('Could not get Google access token' + (data.error ? ': ' + data.error : '')), { status: 502 });
+  }
+  _gTokenCache = { token: data.access_token, exp: now + (Number(data.expires_in) || 3600), email: sa.client_email };
+  return data.access_token;
+}
+
+// Full Firestore REST value → JS (maps, arrays, timestamps included).
+function _fsVal(v) {
+  if (!v || typeof v !== 'object') return null;
+  if ('stringValue'    in v) return v.stringValue;
+  if ('booleanValue'   in v) return v.booleanValue;
+  if ('integerValue'   in v) return Number(v.integerValue);
+  if ('doubleValue'    in v) return Number(v.doubleValue);
+  if ('timestampValue' in v) return Date.parse(v.timestampValue);
+  if ('nullValue'      in v) return null;
+  if ('arrayValue'     in v) return (v.arrayValue.values || []).map(_fsVal);
+  if ('mapValue'       in v) {
+    const o = {};
+    for (const [k, x] of Object.entries(v.mapValue.fields || {})) o[k] = _fsVal(x);
+    return o;
+  }
+  return null;
+}
+function _fsDocFull(doc) {
+  if (!doc || !doc.fields) return null;
+  const o = {};
+  for (const [k, v] of Object.entries(doc.fields)) o[k] = _fsVal(v);
+  return o;
+}
+
+async function _adminGet(token, path) {
+  const res = await fetch(`${_fsUrl(FIRESTORE_PROJECT_ID)}/${path}`, {
+    headers: { Authorization: 'Bearer ' + token },
+  }).catch(() => null);
+  if (!res) throw Object.assign(new Error('Firestore unreachable'), { status: 502 });
+  if (res.status === 404) return null;
+  if (!res.ok) throw Object.assign(new Error('Firestore read failed (' + res.status + ')'), { status: 502 });
+  const raw = await res.json().catch(() => null);
+  return raw ? { data: _fsDocFull(raw) || {}, updateTime: raw.updateTime, name: raw.name } : null;
+}
+
+async function _adminCommit(token, writes) {
+  const base = `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents:commit`;
+  const res = await fetch(base, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ writes }),
+  }).catch(() => null);
+  return !!(res && res.ok);
+}
+
+function _docName(path) {
+  return `projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents/${path}`;
+}
+
+// notifPrefs key for each notification type (same as the app's old typeMap).
+const PUSH_PREF_KEY = {
+  message: 'messages', like: 'likes', repost: 'likes',
+  comment: 'comments', reply: 'comments', wallPost: 'comments',
+  follow: 'followers', friendRequest: 'followers', friendAccepted: 'followers',
+  familyInvite: 'followers', familyAccepted: 'followers', familyDeclined: 'followers',
+  mention: 'mentions', tag: 'tags', announcement: 'announcements', live: 'live',
+};
+
+function _clip(s, n) {
+  s = String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  return s.length > n ? s.slice(0, n - 1) + '…' : s;
+}
+
+// Title + body built on the server from the stored doc and the actor's REAL name.
+function _pushText(n, actorName, privileged) {
+  const who = _clip(actorName || 'Someone', 40);
+  const t = n.type || 'system';
+  const custom = privileged ? _clip(n.body || n.message || '', 180) : '';
+  switch (t) {
+    case 'message':        return ['💬 ' + who, n.preview ? _clip(n.preview, 140) : 'Sent you a message'];
+    case 'like':           return ['❤️ Post liked', who + ' liked your post'];
+    case 'comment':        return ['💬 New comment', n.commentText ? who + ': "' + _clip(n.commentText, 100) + '"' : who + ' commented on your post'];
+    case 'reply':          return ['↩️ New reply', who + ' replied to your comment'];
+    case 'follow':         return ['👤 New follower', who + ' started following you'];
+    case 'friendRequest':  return ['🦋 Friend request', who + ' sent you a friend request'];
+    case 'friendAccepted': return ['✅ Friend request accepted', who + ' accepted your friend request'];
+    case 'familyInvite':   return ['❤️ Family request', who + ' sent you a Family request'];
+    case 'familyAccepted': return ['❤️ Family request accepted', 'You and ' + who + ' are now Family'];
+    case 'familyDeclined': return ['Family request', who + ' declined your Family request'];
+    case 'mention':        return ['@ You were mentioned', who + ' mentioned you'];
+    case 'tag':            return ['🏷️ You were tagged', who + ' tagged you in a post'];
+    case 'repost':         return ['🔄 Post reposted', who + ' reposted your post'];
+    case 'wallPost':       return ['📝 New wall post', who + ' posted on your wall'];
+    case 'game_challenge': return ['🎮 Game challenge', who + ' challenged you' + (n.game ? ' to ' + _clip(n.game, 40) : '')];
+    case 'live':           return ['🔴 ' + who + ' is live', _clip(n.roomTitle || 'Tap to watch', 120)];
+    case 'announcement':   return ['📢 Announcement', custom || 'New announcement on Shadow Nexus Social'];
+    default:
+      if (privileged && n.fromName === 'Shadow Nexus TV') return ['📺 Shadow Nexus TV', custom || 'Update from Shadow Nexus TV'];
+      return ['🔔 Shadow Nexus Social', custom || 'You have a new notification'];
+  }
+}
+
+// Send to every token; returns { sent, dead: [tokens to remove] }.
+async function _fcmSendAll(token, tokens, data) {
+  const url = `https://fcm.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/messages:send`;
+  const strData = {};
+  for (const [k, v] of Object.entries(data)) strData[k] = String(v == null ? '' : v);
+  let sent = 0; const dead = [];
+  await Promise.all(tokens.map(async (t) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      // Data-only: the service worker draws the notification itself (no doubles).
+      body: JSON.stringify({ message: {
+        token: t, data: strData,
+        webpush: { headers: { Urgency: 'high', TTL: '86400' } },
+      } }),
+    }).catch(() => null);
+    if (res && res.ok) { sent++; return; }
+    if (!res) return;
+    const err = await res.json().catch(() => ({}));
+    const code = (err.error && (err.error.details || []).map(d => d.errorCode).find(Boolean)) || (err.error && err.error.status) || '';
+    if (res.status === 404 || code === 'UNREGISTERED' || (res.status === 400 && /INVALID_ARGUMENT/.test(code))) dead.push(t);
+  }));
+  return { sent, dead };
+}
+
+async function _pushToUser(gTok, targetUid, user, data) {
+  const tokens = Array.from(new Set((Array.isArray(user.fcmTokens) ? user.fcmTokens : []).filter(t => typeof t === 'string' && t)));
+  if (!tokens.length) return { sent: 0, tokens: 0, removed: 0 };
+  const r = await _fcmSendAll(gTok, tokens.slice(0, 20), data);
+  if (r.dead.length) {
+    await _adminCommit(gTok, [{ transform: {
+      document: _docName('users/' + targetUid),
+      fieldTransforms: [{ fieldPath: 'fcmTokens', removeAllFromArray: { values: r.dead.map(s => ({ stringValue: s })) } }],
+    } }]);
+  }
+  return { sent: r.sent, tokens: tokens.length, removed: r.dead.length };
+}
+
+async function handlePushNotify(request, env, cors, sec) {
+  if (request.method !== 'POST') return _pushJson({ error: 'Method not allowed' }, 405, cors, sec);
+  let caller;
+  try { caller = await _requireAuth(request, env); }
+  catch (e) { return _pushJson({ error: e.message }, e.status || 401, cors, sec); }
+  if (!_pushServiceAccount(env)) return _pushJson({ ok: false, configured: false, error: 'Push not configured' }, 503, cors, sec);
+
+  const body = await request.json().catch(() => ({}));
+  const targetUid = String(body.targetUid || '');
+  const notifId   = String(body.notifId || '');
+  const idOk = s => /^[A-Za-z0-9_-]{1,128}$/.test(s);
+  if (!idOk(targetUid) || !idOk(notifId)) return _pushJson({ error: 'targetUid and notifId required' }, 400, cors, sec);
+  if (targetUid === caller) return _pushJson({ ok: true, sent: 0, skipped: 'self' }, 200, cors, sec);
+
+  try {
+    const gTok = await _googleAccessToken(env);
+    const nPath = `notifications/${targetUid}/items/${notifId}`;
+    const nDoc = await _adminGet(gTok, nPath);
+    if (!nDoc) return _pushJson({ error: 'Notification not found' }, 404, cors, sec);
+    const n = nDoc.data;
+    if ((n.actorUid || n.fromUid) !== caller) return _pushJson({ error: 'Forbidden: not your notification' }, 403, cors, sec);
+    if (n.pushSentAt) return _pushJson({ ok: true, sent: 0, skipped: 'already' }, 200, cors, sec);
+    const created = typeof n.createdAt === 'number' ? n.createdAt : 0;
+    if (!created || Date.now() - created > PUSH_MAX_AGE_MS) return _pushJson({ error: 'Notification too old' }, 410, cors, sec);
+
+    const [uDoc, aDoc] = await Promise.all([_adminGet(gTok, 'users/' + targetUid), _adminGet(gTok, 'users/' + caller)]);
+    const actor = (aDoc && aDoc.data) || {};
+    const privileged = actor.role === 'founder' || actor.role === 'moderator' || actor.role === 'admin';
+    if (!privileged && !_pushRateOk('n:' + caller, PUSH_RATE_PER_MIN)) return _pushJson({ error: 'Too many pushes — slow down' }, 429, cors, sec);
+    if (!uDoc) return _pushJson({ ok: true, sent: 0, skipped: 'no-user' }, 200, cors, sec);
+    const user = uDoc.data;
+    if (Array.isArray(user.blockedUsers) && user.blockedUsers.includes(caller)) return _pushJson({ ok: true, sent: 0, skipped: 'blocked' }, 200, cors, sec);
+    const prefKey = PUSH_PREF_KEY[n.type];
+    if (prefKey && user.notifPrefs && user.notifPrefs[prefKey] === false) return _pushJson({ ok: true, sent: 0, skipped: 'prefs' }, 200, cors, sec);
+
+    // Claim the notification first so two calls can never both send it.
+    const claimed = await _adminCommit(gTok, [{
+      update: { name: _docName(nPath), fields: { pushSentAt: { timestampValue: new Date().toISOString() } } },
+      updateMask: { fieldPaths: ['pushSentAt'] },
+      currentDocument: { updateTime: nDoc.updateTime },
+    }]);
+    if (!claimed) return _pushJson({ ok: true, sent: 0, skipped: 'already' }, 200, cors, sec);
+
+    const actorName = actor.displayName || actor.username || n.fromName || 'Someone';
+    const [title, text] = _pushText(n, actorName, privileged);
+    const r = await _pushToUser(gTok, targetUid, user, {
+      title, body: text, type: n.type || 'system', notifId,
+      fromUid: caller, roomId: n.roomId || '', tag: 'snx-' + (n.type || 'system') + '-' + (n.type === 'message' ? caller : notifId),
+    });
+    return _pushJson({ ok: true, ...r }, 200, cors, sec);
+  } catch (e) {
+    return _pushJson({ ok: false, configured: e.configured !== false, error: e.message }, e.status || 500, cors, sec);
+  }
+}
+
+async function handlePushTest(request, env, cors, sec) {
+  if (request.method !== 'POST') return _pushJson({ error: 'Method not allowed' }, 405, cors, sec);
+  let caller;
+  try { caller = await _requireAuth(request, env); }
+  catch (e) { return _pushJson({ error: e.message }, e.status || 401, cors, sec); }
+  if (!_pushServiceAccount(env)) return _pushJson({ ok: false, configured: false, error: 'Push not configured' }, 503, cors, sec);
+  if (!_pushRateOk('t:' + caller, PUSH_TEST_PER_MIN)) return _pushJson({ error: 'Too many tests — wait a minute' }, 429, cors, sec);
+  try {
+    const gTok = await _googleAccessToken(env);
+    const uDoc = await _adminGet(gTok, 'users/' + caller);
+    if (!uDoc) return _pushJson({ ok: true, sent: 0, tokens: 0 }, 200, cors, sec);
+    const r = await _pushToUser(gTok, caller, uDoc.data, {
+      title: '🔔 Test notification', body: 'Push notifications are working on this device.',
+      type: 'test', fromUid: '', roomId: '', notifId: '', tag: 'snx-test',
+    });
+    return _pushJson({ ok: true, ...r }, 200, cors, sec);
+  } catch (e) {
+    return _pushJson({ ok: false, configured: e.configured !== false, error: e.message }, e.status || 500, cors, sec);
+  }
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ── ADMIN: DELETE A MEMBER'S LOGIN (BUILD SNS-2026-ADMIN-DEL-001) ────────────
+//   POST /admin/delete-user  { idToken, targetUid }
+//   (idToken may also come as Authorization: Bearer <idToken>)
+//   Founder only — checked here from users/{caller}.role with the service
+//   account, never trusted from the request. Deletes the Firebase Auth account
+//   of targetUid; the Founder's browser then removes the member's Firestore
+//   data (allowed by the rules). Refuses to delete the caller or any Founder.
+//   An account that is already gone from Auth counts as success, so a cleanup
+//   that was interrupted can be finished by pressing Delete again.
+//   Uses the same FCM_SERVICE_ACCOUNT secret as push; without it → 503 and
+//   nothing is deleted.
+// ═════════════════════════════════════════════════════════════════════════════
+async function handleAdminDeleteUser(request, env, cors, sec) {
+  const body = await request.json().catch(() => ({}));
+  const authHeader = request.headers.get('Authorization') || '';
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : String(body.idToken || '');
+  const targetUid = String(body.targetUid || '');
+
+  if (!idToken) return _pushJson({ error: 'Authentication required' }, 401, cors, sec);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(targetUid)) return _pushJson({ error: 'targetUid required' }, 400, cors, sec);
+  if (!env.FIREBASE_WEB_API_KEY) return _pushJson({ error: 'Auth service not configured' }, 503, cors, sec);
+
+  let caller;
+  try { caller = await _fbVerifyToken(env, idToken); }
+  catch (e) { return _pushJson({ error: e.message }, e.status || 401, cors, sec); }
+
+  if (!_pushServiceAccount(env)) {
+    return _pushJson({ error: 'Account deletion is not set up on the server yet (missing service-account key)', configured: false }, 503, cors, sec);
+  }
+  if (targetUid === caller) return _pushJson({ error: 'You cannot delete your own account here' }, 400, cors, sec);
+
+  try {
+    const gTok = await _googleAccessToken(env);
+    const [me, target] = await Promise.all([_adminGet(gTok, 'users/' + caller), _adminGet(gTok, 'users/' + targetUid)]);
+    if (!me || me.data.role !== 'founder') return _pushJson({ error: 'Forbidden: Founder access required' }, 403, cors, sec);
+    if (target && target.data.role === 'founder') return _pushJson({ error: 'A Founder account cannot be deleted' }, 403, cors, sec);
+
+    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/accounts:delete`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + gTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ localId: targetUid }),
+    }).catch(() => null);
+    if (!res) return _pushJson({ error: 'Firebase Auth unreachable' }, 502, cors, sec);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      const msg = (err.error && err.error.message) || ('status ' + res.status);
+      if (/USER_NOT_FOUND/.test(msg)) {
+        return _pushJson({ ok: true, deleted: false, alreadyGone: true }, 200, cors, sec);
+      }
+      return _pushJson({ error: 'Could not delete the login: ' + msg }, 502, cors, sec);
+    }
+    console.log('[admin/delete-user] auth account deleted', targetUid, 'by', caller);
+    return _pushJson({ ok: true, deleted: true }, 200, cors, sec);
+  } catch (e) {
+    return _pushJson({ error: e.message }, e.status || 500, cors, sec);
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url    = new URL(request.url);
@@ -2450,6 +2811,10 @@ export default {
 
     // ── Owner-scoped R2 delete (members deleting their own files) ──
     if (url.pathname === '/r2/delete') return handleR2Delete(request, env, cors, sec);
+
+    // ── Push notifications (FCM HTTP v1) ──
+    if (url.pathname === '/push/notify') return handlePushNotify(request, env, cors, sec);
+    if (url.pathname === '/push/test')   return handlePushTest(request, env, cors, sec);
 
 
     // ── Supabase proxy endpoints (Music Hub 2.0) ──
