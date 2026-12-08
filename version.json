@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-PUSH-001",
-  "swVersion": "v114",
+  "buildId": "SNS-2026-ADMIN-DEL-002",
+  "swVersion": "v115",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-PUSH-001: Real phone push notifications through the worker (messages, requests, TV decisions), working notification taps, and a Settings test button."
+  "note": "SNS-2026-ADMIN-DEL-002: Founder can delete accounts even before the worker is updated (content removed, login locked); clearer push test message."
 }

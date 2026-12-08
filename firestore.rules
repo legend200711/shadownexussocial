@@ -131,11 +131,14 @@ service cloud.firestore {
       allow create: if isOwner(uid);
       // Owner can delete their own account; Founder can delete any user's account
       // (used by the Founder Panel "Delete Account" function in adminDeleteUser).
-      allow delete: if isOwner(uid) || isFounder();
+      // A profile the Founder replaced with a { deleted: true } marker (login
+      // could not be removed) is locked: its owner can neither edit nor remove
+      // it, and nobody can deliver into it. (ADMIN-DEL-002)
+      allow delete: if (isOwner(uid) && resource.data.get('deleted', false) != true) || isFounder();
 
       allow update: if
-        isOwner(uid)
-        || (isSignedIn() && isDeliveryUpdate() && !touchesThemeFields())
+        (isOwner(uid) && resource.data.get('deleted', false) != true)
+        || (isSignedIn() && isDeliveryUpdate() && !touchesThemeFields() && resource.data.get('deleted', false) != true)
         || isModerator();
 
       // ── Per-user notifications subcollection ──────────────────────────────
