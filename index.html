@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-PUSH-001">
+<meta name="snx-commit" content="SNS-2026-ADMIN-DEL-002">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -12323,7 +12323,9 @@ body.arcade-fs-ios body::after { display:none !important; }
               body: JSON.stringify({ targetUid, notifId }),
           });
           const j = await res.json().catch(() => ({}));
-          if (res.status === 503 && j.configured === false) {
+          // Not set up yet, or the worker is still the old version (its upload
+          // handler answers "Invalid form data") → stop trying for 10 minutes.
+          if ((res.status === 503 && j.configured === false) || /form data/i.test(String(j.error || ''))) {
               _snxPushDisabledUntil = Date.now() + 10 * 60 * 1000;
               return { handled: false };
           }
@@ -12354,6 +12356,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           const j = await res.json().catch(() => ({}));
           if (res.status === 503 && j.configured === false) say('Push sending is not switched on yet on the server.', '#fc6');
           else if (res.status === 429) say('Please wait a minute before testing again.', '#fc6');
+          else if (res.status === 404 || res.status >= 500 || /form data/i.test(String(j.error || ''))) say('The server hasn\'t been updated for push yet. Your device is ready — it will work once the worker is deployed.', '#fc6');
           else if (!res.ok) say('Could not send: ' + String(j.error || res.status).replace(/\.+$/, '') + '.', '#f88');
           else if (j.sent > 0) say('Sent to ' + j.sent + (j.sent === 1 ? ' device' : ' devices') + '. It should arrive in a few seconds.', '#7d7');
           else say('No devices registered for your account yet. Turn push on above, then try again.', '#fc6');
@@ -13115,6 +13118,17 @@ body.arcade-fs-ios body::after { display:none !important; }
           // ── Timing: global user set ──
           if (window.__snxT && !window.__snxT.GLOBAL_USER_SET) { window.__snxT.GLOBAL_USER_SET = performance.now(); console.log('[SNS-STARTUP] profile-ready +' + Math.round(window.__snxT.GLOBAL_USER_SET) + 'ms'); }
           console.log('[SNX PROFILE] user-exposed uid=' + user.uid.slice(0,8) + '…');
+
+          // ── Deleted-account lockout (ADMIN-DEL-002) ──
+          // An account the Founder deleted while its login could not be removed
+          // keeps only a { deleted:true } marker. Sign it straight back out.
+          getDoc(doc(db, "users", user.uid)).then(async (_ds) => {
+              if (_ds.exists() && _ds.data().deleted === true) {
+                  console.warn('[SNX AUTH] deleted account — signing out');
+                  try { await signOut(auth); } catch (_) {}
+                  alert('This account has been deleted by Shadow Nexus Social and can no longer be used.');
+              }
+          }).catch(() => {});
 
           // Best-effort presence + status writes — fire-and-forget (no await).
           // A slow or offline network should NEVER delay the feed from appearing.
@@ -15539,7 +15553,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           snap.forEach(d => {
               const u = d.data();
               if (!u.uid || u.uid === currentUser.uid || seen.has(u.uid)) return;
-              if (!u.displayName) return;
+              if (!u.displayName || u.deleted === true) return;
               const priv = u.privacySettings?.findMe || 'everyone';
               if (priv === 'nobody') return;
               if (priv === 'friends' && !myFriends.includes(u.uid)) return;
@@ -20336,7 +20350,7 @@ body.arcade-fs-ios body::after { display:none !important; }
       listEl.innerHTML = '<div class="empty-state" style="padding:14px 0;">Loading…</div>';
       try {
           const snap = await getDocs(collection(db, 'users'));
-          let users = snap.docs.map(d => d.data()).filter(u => u.uid && u.displayName);
+          let users = snap.docs.map(d => d.data()).filter(u => u.uid && u.displayName && u.deleted !== true);
           // Never show the founder in this list
           users = users.filter(u => u.role !== 'founder');
           if (q) users = users.filter(u =>
@@ -20436,7 +20450,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           users.sort((a,b)=>{ const _ao=snxIsUserOnline(a),_bo=snxIsUserOnline(b); if(_ao&&!_bo)return -1; if(_bo&&!_ao)return 1; return(a.displayName||'').localeCompare(b.displayName||''); });
 
           // Update dashboard stats
-          const allUsers = snap.docs.map(d=>d.data()).filter(u=>u.uid&&u.displayName);
+          const allUsers = snap.docs.map(d=>d.data()).filter(u=>u.uid&&u.displayName&&u.deleted!==true);
           const todayMs  = new Date(new Date().setHours(0,0,0,0)).getTime();
           const _s = (id,v)=>{ const el=document.getElementById(id); if(el)el.textContent=v; };
           _s('adminStatTotal',   allUsers.length);
@@ -20511,15 +20525,27 @@ body.arcade-fs-ios body::after { display:none !important; }
           // ── Step 1: Delete Firebase Auth account via the Cloudflare Worker ──
           // The client SDK can only delete the currently signed-in user.
           // All admin Auth deletions must go through the server-side worker.
-          const idToken = await currentUser.getIdToken(true);
-          const workerResp = await fetch(`${R2_UPLOAD_URL}/admin/delete-user`, {
-              method:  'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body:    JSON.stringify({ idToken, targetUid: uid }),
-          });
-          const workerData = await workerResp.json().catch(() => ({}));
-          if (!workerResp.ok) {
-              throw new Error(workerData.error || `Worker error ${workerResp.status}`);
+          // If the worker can't remove the login (not updated / not set up /
+          // unreachable), we still delete everything else and lock the login
+          // with a "deleted" marker on the profile (ADMIN-DEL-002). Only a real
+          // refusal (401/403) stops the deletion.
+          let _loginRemoved = false;
+          try {
+              const idToken = await currentUser.getIdToken(true);
+              const workerResp = await fetch(`${R2_UPLOAD_URL}/admin/delete-user`, {
+                  method:  'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body:    JSON.stringify({ idToken, targetUid: uid }),
+              });
+              const workerData = await workerResp.json().catch(() => ({}));
+              if (workerResp.status === 401 || workerResp.status === 403) {
+                  throw Object.assign(new Error(workerData.error || `Worker error ${workerResp.status}`), { _refused: true });
+              }
+              _loginRemoved = workerResp.ok;
+              if (!workerResp.ok) console.warn('[AdminDeleteUser] login not removed by worker — will lock it instead:', workerResp.status, workerData.error || '');
+          } catch (_wErr) {
+              if (_wErr && _wErr._refused) throw _wErr;
+              console.warn('[AdminDeleteUser] worker unreachable — will lock the login instead:', _wErr && _wErr.message);
           }
 
           // ── Step 2: Delete Firestore data (Founder has permission via security rules) ──
@@ -20558,13 +20584,25 @@ body.arcade-fs-ios body::after { display:none !important; }
                   }
               } catch (_) {}
           }
-          // Delete the Firestore user profile document (Founder is allowed by security rules)
-          await deleteDoc(doc(db, 'users', uid)).catch(() => {});
+          if (_loginRemoved) {
+              // Delete the Firestore user profile document (Founder is allowed by security rules)
+              await deleteDoc(doc(db, 'users', uid)).catch(() => {});
+          } else {
+              // Login still exists → replace the profile with a "deleted" marker.
+              // The app signs that login out on sight, and the rules stop it
+              // from editing or removing the marker.
+              await setDoc(doc(db, 'users', uid), {
+                  uid, deleted: true, suspended: true, deletedAt: Date.now(),
+                  displayName: 'Deleted account', username: '', avatar: '', status: 'offline',
+              });
+          }
 
           // ── Step 3: Audit log ──
-          await adminAuditLog('DELETE_USER', `Permanently deleted account: ${name} (${uid})`);
+          await adminAuditLog('DELETE_USER', `Permanently deleted account: ${name} (${uid})` + (_loginRemoved ? '' : ' — login locked (not removed)'));
 
-          toastNotification(`🗑 Account "${name}" permanently deleted.`);
+          toastNotification(_loginRemoved
+              ? `🗑 Account "${name}" permanently deleted.`
+              : `🗑 "${name}" deleted — their content is gone and their login is locked.`);
           renderAdminPanel();
       } catch (e) {
           console.error('[AdminDeleteUser]', e);
@@ -25998,7 +26036,7 @@ function _supportStopCanvas() {
       listEl.innerHTML = '<div class="empty-state">Searching…</div>';
       try {
           const snap = await getDocs(collection(db,'users'));
-          let users = snap.docs.map(d=>d.data()).filter(u => u.uid && u.displayName && u.role !== 'founder' && u.role !== 'administrator');
+          let users = snap.docs.map(d=>d.data()).filter(u => u.uid && u.displayName && u.deleted !== true && u.role !== 'founder' && u.role !== 'administrator');
           users = users.filter(u => (u.displayName||'').toLowerCase().includes(q_str)||(u.username||'').toLowerCase().includes(q_str));
           if (!users.length) { listEl.innerHTML = '<div class="empty-state">No users found.</div>'; return; }
           listEl.innerHTML = '';
@@ -31906,8 +31944,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-PUSH-001';
-  var SW_VER   = 'v114';
+  var BUILD_ID = 'SNS-2026-ADMIN-DEL-002';
+  var SW_VER   = 'v115';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32185,10 +32223,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-PUSH-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-ADMIN-DEL-002' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v114' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v115' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32303,8 +32341,8 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-PUSH-001';
-  var _SNX_SW_VER   = 'v114';
+  var _SNX_BUILD    = 'SNS-2026-ADMIN-DEL-002';
+  var _SNX_SW_VER   = 'v115';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
 
