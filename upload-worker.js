@@ -2437,7 +2437,8 @@ function _pushRateOk(key, limit) {
 }
 
 function _pushServiceAccount(env) {
-  const raw = env.FCM_SERVICE_ACCOUNT;
+  // Same Firebase service-account key serves push and admin actions.
+  const raw = env.FCM_SERVICE_ACCOUNT || env.FIREBASE_SERVICE_ACCOUNT;
   if (!raw) return null;
   try {
     const sa = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -2469,7 +2470,7 @@ async function _googleAccessToken(env) {
   const header = _b64urlStr(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const claims = _b64urlStr(JSON.stringify({
     iss: sa.client_email,
-    scope: 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore',
+    scope: 'https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/identitytoolkit',
     aud: 'https://oauth2.googleapis.com/token',
     iat: now, exp: now + 3600,
   }));
@@ -2692,6 +2693,66 @@ async function handlePushTest(request, env, cors, sec) {
     return _pushJson({ ok: true, ...r }, 200, cors, sec);
   } catch (e) {
     return _pushJson({ ok: false, configured: e.configured !== false, error: e.message }, e.status || 500, cors, sec);
+  }
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ── ADMIN: DELETE A MEMBER'S LOGIN (BUILD SNS-2026-ADMIN-DEL-001) ────────────
+//   POST /admin/delete-user  { idToken, targetUid }
+//   (idToken may also come as Authorization: Bearer <idToken>)
+//   Founder only — checked here from users/{caller}.role with the service
+//   account, never trusted from the request. Deletes the Firebase Auth account
+//   of targetUid; the Founder's browser then removes the member's Firestore
+//   data (allowed by the rules). Refuses to delete the caller or any Founder.
+//   An account that is already gone from Auth counts as success, so a cleanup
+//   that was interrupted can be finished by pressing Delete again.
+//   Uses the same FCM_SERVICE_ACCOUNT secret as push; without it → 503 and
+//   nothing is deleted.
+// ═════════════════════════════════════════════════════════════════════════════
+async function handleAdminDeleteUser(request, env, cors, sec) {
+  const body = await request.json().catch(() => ({}));
+  const authHeader = request.headers.get('Authorization') || '';
+  const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : String(body.idToken || '');
+  const targetUid = String(body.targetUid || '');
+
+  if (!idToken) return _pushJson({ error: 'Authentication required' }, 401, cors, sec);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(targetUid)) return _pushJson({ error: 'targetUid required' }, 400, cors, sec);
+  if (!env.FIREBASE_WEB_API_KEY) return _pushJson({ error: 'Auth service not configured' }, 503, cors, sec);
+
+  let caller;
+  try { caller = await _fbVerifyToken(env, idToken); }
+  catch (e) { return _pushJson({ error: e.message }, e.status || 401, cors, sec); }
+
+  if (!_pushServiceAccount(env)) {
+    return _pushJson({ error: 'Account deletion is not set up on the server yet (missing service-account key)', configured: false }, 503, cors, sec);
+  }
+  if (targetUid === caller) return _pushJson({ error: 'You cannot delete your own account here' }, 400, cors, sec);
+
+  try {
+    const gTok = await _googleAccessToken(env);
+    const [me, target] = await Promise.all([_adminGet(gTok, 'users/' + caller), _adminGet(gTok, 'users/' + targetUid)]);
+    if (!me || me.data.role !== 'founder') return _pushJson({ error: 'Forbidden: Founder access required' }, 403, cors, sec);
+    if (target && target.data.role === 'founder') return _pushJson({ error: 'A Founder account cannot be deleted' }, 403, cors, sec);
+
+    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/accounts:delete`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + gTok, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ localId: targetUid }),
+    }).catch(() => null);
+    if (!res) return _pushJson({ error: 'Firebase Auth unreachable' }, 502, cors, sec);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      const msg = (err.error && err.error.message) || ('status ' + res.status);
+      if (/USER_NOT_FOUND/.test(msg)) {
+        return _pushJson({ ok: true, deleted: false, alreadyGone: true }, 200, cors, sec);
+      }
+      return _pushJson({ error: 'Could not delete the login: ' + msg }, 502, cors, sec);
+    }
+    console.log('[admin/delete-user] auth account deleted', targetUid, 'by', caller);
+    return _pushJson({ ok: true, deleted: true }, 200, cors, sec);
+  } catch (e) {
+    return _pushJson({ error: e.message }, e.status || 500, cors, sec);
   }
 }
 
