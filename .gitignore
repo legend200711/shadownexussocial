@@ -45,3 +45,5 @@ server/snx-live/.env.production
 *-service-account*.json
 firebase-service-account*.json
 credentials*.json
+.guestbox-backup/
+.guestbox-rules/

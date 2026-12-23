@@ -1003,9 +1003,11 @@
   grid-template-rows: 1fr 1fr;
 }
 
-/* 5 people — host top-left large, 2×2 guests top-right + bottom */
+/* 5 people — host large on the left, 2×2 guests on the right.
+   GUESTBOX-001: was 3fr 2fr, which left only two cells for four guests
+   (guests 3 and 4 collapsed to 2px rows). */
 .snx-live-stage[data-layout="auto"][data-boxes="5"] .snx-live-boxes {
-  grid-template-columns: 3fr 2fr;
+  grid-template-columns: 2fr 1fr 1fr;
   grid-template-rows: 1fr 1fr;
 }
 .snx-live-stage[data-layout="auto"][data-boxes="5"] .snx-live-boxes .snx-box[data-role="host"] {
@@ -1362,6 +1364,43 @@
 }
 .snx-box-cam-off.show { display: flex; }
 .snx-box-cam-off-icon { font-size: 26px; }
+
+/* ── [GUESTBOX-001] Camera-off placeholder initial ── */
+.snx-box-cam-off-avatar {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  font-weight: 900;
+  color: #00AEEF;
+  background: rgba(0, 174, 239, 0.12);
+  border: 1px solid rgba(0, 174, 239, 0.45);
+}
+.snx-box-cam-off-avatar + .snx-box-cam-off-icon { display: none; }
+
+/* ── [GUESTBOX-001] Mic-muted badge (top-left; remove button is top-right) ── */
+.snx-box-mic-off {
+  display: none;
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 12;
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 5px;
+  border-radius: 6px;
+  background: rgba(40, 0, 10, 0.75);
+  border: 1px solid rgba(255, 60, 90, 0.55);
+}
+.snx-box-mic-off.show { display: block; }
+
+/* Reconnecting reads as "in progress", not "lost" */
+.snx-box[data-state="reconnecting"] .snx-box-disconnected-icon { opacity: 0.9; animation: snxBoxPulse 1.2s ease-in-out infinite; }
+.snx-box[data-state="reconnecting"] .snx-box-disconnected-text { color: rgba(0, 174, 239, 0.85); }
+@keyframes snxBoxPulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
 
 /* ── Connecting state (Nexus ring) ── */
 .snx-box-connecting {
