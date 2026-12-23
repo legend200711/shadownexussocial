@@ -64,8 +64,8 @@ service cloud.firestore {
     // Fields a signed-in user is allowed to deliver into ANOTHER user's document.
     function isDeliveryUpdate() {
       let allowed = [
-        'notifications',
-        'pushQueue',
+        // 'notifications' and 'pushQueue' removed (PRIVACY-001): alerts are now
+        // delivered to users/{uid}/private/queue, which only its owner can read.
         'friendRequestsReceived',
         'friendRequestsSent',
         'familyInvitesReceived',
@@ -96,6 +96,16 @@ service cloud.firestore {
              get(/databases/$(database)/documents/users/$(ownerUid)).data.friends;
     }
 
+    // PRIVACY-001: users/{uid} is world-readable (profiles, search), so these
+    // private fields must never be put back into it. They live in
+    // users/{uid}/private/account and users/{uid}/private/queue instead.
+    // Removing them (the migration) is always allowed.
+    function addsPrivateUserField() {
+      let f = ['email', 'fcmTokens', 'fcmTokenUpdatedAt', 'pushQueue', 'notifications'];
+      let d = request.resource.data.diff(resource.data);
+      return d.addedKeys().hasAny(f) || d.changedKeys().hasAny(f);
+    }
+
     // Returns true if the update touches any profile-theme-owned fields.
     // These may only be written by the profile owner — never via delivery updates.
     function touchesThemeFields() {
@@ -114,9 +124,9 @@ service cloud.firestore {
     // Public profile info (username, displayName, avatar, followerCount, isLive)
     // is readable without authentication — required for public search, profile
     // pages, and Firestore rule get() calls that happen before auth resolves.
-    // Sensitive fields (notifications, pushQueue, etc.) are never exposed to
-    // other users — the client only requests them for the authenticated user's
-    // own document.
+    // Because this document is readable by ANYONE, private data (email, push
+    // tokens, alert queue, old notifications) must not be stored in it — see
+    // users/{uid}/private below (PRIVACY-001).
     //
     // Changed from: allow read: if isSignedIn()
     // Reason: The prior restriction caused the auth gate loading loop.
@@ -137,9 +147,31 @@ service cloud.firestore {
       allow delete: if (isOwner(uid) && resource.data.get('deleted', false) != true) || isFounder();
 
       allow update: if
-        (isOwner(uid) && resource.data.get('deleted', false) != true)
+        (isOwner(uid) && resource.data.get('deleted', false) != true && !addsPrivateUserField())
         || (isSignedIn() && isDeliveryUpdate() && !touchesThemeFields() && resource.data.get('deleted', false) != true)
         || isModerator();
+
+      // ── Private profile data (PRIVACY-001) ─────────────────────────────────
+      // users/{uid}/private/account — { email, fcmTokens, fcmTokenUpdatedAt,
+      //                                 legacyNotifications }
+      // users/{uid}/private/queue   — { pushQueue: [ … ] } in-app alert queue
+      // Only the owner (and the Founder, for the one-time migration) can read
+      // or write them. Other members may only ADD one alert to someone's queue
+      // — they can never read it, change existing entries or clear it.
+      match /private/{docId} {
+        allow read: if isOwner(uid) || isFounder();
+        allow write: if (isOwner(uid) || isFounder()) && docId in ['account', 'queue'];
+        allow create: if docId == 'queue' && isSignedIn()
+          && request.resource.data.keys().hasOnly(['pushQueue'])
+          && request.resource.data.pushQueue is list
+          && request.resource.data.pushQueue.size() == 1;
+        allow update: if docId == 'queue' && isSignedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pushQueue'])
+          && request.resource.data.pushQueue is list
+          && request.resource.data.pushQueue.size() == resource.data.pushQueue.size() + 1
+          && request.resource.data.pushQueue.hasAll(resource.data.pushQueue)
+          && request.resource.data.pushQueue.size() <= 50;
+      }
 
       // ── Per-user notifications subcollection ──────────────────────────────
       // notifications/{uid}/items/{notifId}
@@ -291,8 +323,13 @@ service cloud.firestore {
 
     match /stories/{storyId} {
       allow read:   if true;
-      allow create: if isSignedIn();
-      allow update: if isSignedIn();
+      // PRIVACY-001: a story must be posted as yourself, and only its author
+      // (or the Founder) may change it. Previously any member could edit any story.
+      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid;
+      allow update: if isSignedIn()
+        && (resource.data.get('authorUid', '') == request.auth.uid
+            || resource.data.get('uid', '') == request.auth.uid
+            || isFounder());
       allow delete: if isSignedIn()
         && (resource.data.authorUid == request.auth.uid
             || resource.data.uid    == request.auth.uid

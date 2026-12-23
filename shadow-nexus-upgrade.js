@@ -844,8 +844,9 @@
         await updateEmail(cu, newEmail);
         _toast('✓ Email updated to ' + newEmail);
       }
-      const { db, doc, updateDoc } = _fs();
-      if (db) await updateDoc(doc(db,'users',cu.uid), { email: newEmail }).catch(()=>{});
+      // PRIVACY-001: email is private — users/{uid}/private/account, not the public profile
+      const { db, doc, setDoc } = _fs();
+      if (db && setDoc) await setDoc(doc(db,'users',cu.uid,'private','account'), { email: String(newEmail).toLowerCase() }, { merge: true }).catch(()=>{});
       document.getElementById('snxNewEmail').value='';
       document.getElementById('snxEmailCurPass').value='';
     } catch(e) {
