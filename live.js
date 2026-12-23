@@ -104,7 +104,7 @@
 
 import {
   ref, set, get, update, remove, push,
-  onValue, off, onDisconnect, query, limitToLast,
+  onValue, off, onDisconnect, query, limitToLast, orderByChild, equalTo,
 } from 'https://www.gstatic.com/firebasejs/12.18.0/firebase-database.js';
 
 /* ══════════════════════════════════════════════════════════
@@ -288,6 +288,40 @@ function _filterActiveRooms(allRoomsVal) {
 }
 
 window._snxLiveFilterActiveRooms = _filterActiveRooms;
+
+/* ── [LIVE-FIX-001] Live-room list and clean-up ─────────────────────────────
+   Every room ever started stays in liveRooms (717 by Dec 2026, 715 ended), and
+   the hub, the feed banner and the TV studio each downloaded all of them to
+   find the one or two that are live. This asks for status == 'live' only.
+   (Needs ".indexOn": ["status"] on liveRooms in database.rules.json; without
+   the index the SDK still works but filters on the device.) */
+function _liveRoomsQuery(db) {
+  return query(ref(db, 'liveRooms'), orderByChild('status'), equalTo('live'));
+}
+window._snxLiveRoomsQuery = _liveRoomsQuery;
+
+// Clean-up helpers live in index.html (always loaded; live.js loads only
+// when the Live page opens): window._snxLiveRoomIsOld / _snxLiveRemoveRoom.
+
+// Host: remove your own rooms that ended more than a day ago. Runs when you
+// go live — reads only your own rooms.
+async function _cleanupOwnOldRooms(userId, db) {
+  try {
+    const snap = await get(query(ref(db, 'liveRooms'), orderByChild('hostId'), equalTo(userId)));
+    if (!snap.exists()) return 0;
+    const isOld = window._snxLiveRoomIsOld, rm = window._snxLiveRemoveRoom;
+    if (typeof isOld !== 'function' || typeof rm !== 'function') return 0;
+    const now = Date.now(); let n = 0;
+    const all = snap.val() || {};
+    for (const id of Object.keys(all)) {
+      const r = all[id];
+      if (r && r.status === 'live') continue;      // _endAbandonedRooms handles these
+      if (isOld(r, now) && await rm(db, id)) n++;
+    }
+    if (n) _log('[CLEANUP] removed ' + n + ' of your old rooms');
+    return n;
+  } catch (e) { _log('[CLEANUP] own rooms skipped: ' + (e && e.message)); return 0; }
+}
 
 /* ══════════════════════════════════════════════════════════
    MODULE STATE
@@ -824,7 +858,8 @@ function _buildSetupHTML() {
 async function _endAbandonedRooms(userId, db) {
   _log('Checking for abandoned rooms for host: ' + userId);
   try {
-    const snap = await get(ref(db, 'liveRooms'));
+    // LIVE-FIX-001: only live rooms are fetched, not every room ever made.
+    const snap = await get(_liveRoomsQuery(db));
     if (!snap.exists()) return;
     const all = snap.val() || {};
     const abandoned = Object.values(all).filter(
@@ -858,6 +893,7 @@ async function _startLive(user, localStream, title, facingMode, camOn, micOn) {
   await _fetchTurnConfig();
 
   await _endAbandonedRooms(user.uid, db);
+  _cleanupOwnOldRooms(user.uid, db);   // LIVE-FIX-001 — not awaited, never blocks going live
 
   const ud         = _userData();
   const sessionId  = _uid();
@@ -1362,9 +1398,14 @@ function _renderHub() {
     return;
   }
 
-  if (_S.hubRef && _S.hubCb) { try { off(_S.hubRef, 'value', _S.hubCb); } catch (_) {} }
+  // onValue() returns an unsubscribe function — call it (off() with that
+  // function never matched, so the old listener was left running).
+  if (_S.hubRef && _S.hubCb) {
+    try { if (typeof _S.hubCb === 'function') _S.hubCb(); else off(_S.hubRef, 'value', _S.hubCb); } catch (_) {}
+  }
 
-  const roomsRef = ref(db, 'liveRooms');
+  // LIVE-FIX-001: listen to live rooms only, not every room ever made.
+  const roomsRef = _liveRoomsQuery(db);
   _log('[LIVE] list subscription ready — listening to liveRooms');
   const hubCb = onValue(roomsRef, (snap) => {
     console.log('[LIVE] 9 Live RTDB first callback');
@@ -1483,7 +1524,9 @@ async function _openViewerScreen(roomId) {
   _showOverlay(_buildViewerHTML(room));
 
   const user   = _user();
-  const sessId = _uid();
+  // LIVE-FIX-001: the session id starts with the viewer's uid, so the rules
+  // can let each viewer write only their own presence/signaling entry.
+  const sessId = (user && user.uid ? user.uid + '_' : '') + _uid();
   _S.viewRoomId = roomId;
   _S.viewSessId = sessId;
   _S.viewUnsubs = [];

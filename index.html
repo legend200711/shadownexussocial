@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-PRIVACY-001">
+<meta name="snx-commit" content="SNS-2026-LIVE-FIX-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -12048,7 +12048,7 @@ body.arcade-fs-ios body::after { display:none !important; }
   import { getAuth, setPersistence, browserLocalPersistence, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, reauthenticateWithCredential, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-auth.js";
   import { getFirestore, doc, setDoc, getDoc, getDocFromCache, getDocFromServer, updateDoc, deleteDoc, collection, collectionGroup, addDoc, query, orderBy, limit, startAfter, onSnapshot, arrayUnion, arrayRemove, runTransaction, where, getDocs, writeBatch, increment, serverTimestamp, enableNetwork, disableNetwork, deleteField } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
   import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-messaging.js";
-  import { getDatabase as _getRtdb, ref as _rtdbRef, set as _rtdbSet, remove as _rtdbRemove, get as _rtdbGet, onDisconnect as _rtdbOnDisconnect, serverTimestamp as _rtdbServerTimestamp, onValue as _rtdbOnValue, off as _rtdbOff } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-database.js";
+  import { getDatabase as _getRtdb, ref as _rtdbRef, set as _rtdbSet, remove as _rtdbRemove, get as _rtdbGet, onDisconnect as _rtdbOnDisconnect, serverTimestamp as _rtdbServerTimestamp, onValue as _rtdbOnValue, off as _rtdbOff, query as _rtdbQuery, orderByChild as _rtdbOrderByChild, equalTo as _rtdbEqualTo } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-database.js";
   import { getStorage, ref as _storageRef, uploadBytesResumable, getDownloadURL, deleteObject } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-storage.js";
 
   const firebaseConfig = {
@@ -12107,7 +12107,53 @@ body.arcade-fs-ios body::after { display:none !important; }
   window._snxUpdateDoc  = updateDoc;
 
   // ── Expose RTDB helpers for presence (used by _attachFriendRtdbStatus) ──
-  window._snxRtdbApi = { getDatabase: _getRtdb, ref: _rtdbRef, set: _rtdbSet, remove: _rtdbRemove, get: _rtdbGet, onValue: _rtdbOnValue, off: _rtdbOff };
+  /* ── [LIVE-FIX-001] Clean-up of old live rooms ──────────────────────
+     Every live stream ever started stayed in liveRooms (717 by Dec 2026,
+     715 ended). Rooms that ended more than a day ago — or are stuck as
+     'live' with no heartbeat for a day, or are broken records with no host —
+     are removed with their chat, connection details, viewer list and guest
+     requests. Hosts clear their own when they go live (live.js); the
+     Founder's app clears everyone's at most every 12 h. Ended rooms are not
+     shown anywhere in the app. */
+  const _SNX_LIVE_KEEP_MS = 24 * 60 * 60 * 1000;
+  window._snxLiveRoomIsOld = function (r, now) {
+    if (!r || typeof r !== 'object' || !r.hostId) return true;
+    const last = Math.max(Number(r.endedAt) || 0, Number(r.lastHeartbeat) || 0,
+                          Number(r.hostHb) || 0, Number(r.startedAt) || 0);
+    return ((now || Date.now()) - last) > _SNX_LIVE_KEEP_MS;
+  };
+  // Room data first: the rules check the room's host while the room exists.
+  window._snxLiveRemoveRoom = async function (db, roomId) {
+    for (const p of ['liveChats', 'liveSignaling', 'livePresence', 'guestRequests', 'guestSignaling']) {
+      try { await _rtdbRemove(_rtdbRef(db, p + '/' + roomId)); } catch (_) {}
+    }
+    try { await _rtdbRemove(_rtdbRef(db, 'liveRooms/' + roomId)); return true; } catch (_) { return false; }
+  };
+  // Founder only. Returns { checked, removed }, or null when skipped.
+  window.snxLiveCleanupAll = async function (force) {
+    try {
+      if (window._snxRole !== 'founder') return null;
+      const db = window._snxLiveDB; if (!db) return null;
+      const KEY = 'snxLiveCleanupAt';
+      if (!force && Date.now() - Number(localStorage.getItem(KEY) || 0) < 12 * 60 * 60 * 1000) return null;
+      localStorage.setItem(KEY, String(Date.now()));
+      const snap = await _rtdbGet(_rtdbRef(db, 'liveRooms'));
+      const all = (snap.exists() && snap.val()) || {};
+      const now = Date.now(); let removed = 0, checked = 0;
+      for (const id of Object.keys(all)) {
+        checked++;
+        if (!window._snxLiveRoomIsOld(all[id], now)) continue;
+        if (await window._snxLiveRemoveRoom(db, id)) removed++;
+      }
+      console.log('[SNX LIVE] clean-up: removed ' + removed + ' old rooms of ' + checked);
+      return { checked, removed };
+    } catch (e) {
+      console.warn('[SNX LIVE] clean-up failed:', e && e.message);
+      return null;
+    }
+  };
+
+  window._snxRtdbApi = { getDatabase: _getRtdb, ref: _rtdbRef, set: _rtdbSet, remove: _rtdbRemove, get: _rtdbGet, onValue: _rtdbOnValue, off: _rtdbOff, query: _rtdbQuery, orderByChild: _rtdbOrderByChild, equalTo: _rtdbEqualTo };
 
   // ── Expose RTDB extension helpers for Radio Presence + DJ Mode ──
   // onDisconnect and serverTimestamp are not in _snxRtdbApi above; add them here.
@@ -12857,7 +12903,10 @@ body.arcade-fs-ios body::after { display:none !important; }
 
       console.log(_FLTAG, 'RTDB watcher attached — path: liveRooms');
 
-      const roomsRef = rtdbApi.ref(rtdb, 'liveRooms');
+      // LIVE-FIX-001: live rooms only, not every room ever made.
+      const roomsRef = (typeof rtdbApi.query === 'function')
+        ? rtdbApi.query(rtdbApi.ref(rtdb, 'liveRooms'), rtdbApi.orderByChild('status'), rtdbApi.equalTo('live'))
+        : rtdbApi.ref(rtdb, 'liveRooms');
       _rtdbUnsub = rtdbApi.onValue(
         roomsRef,
         snap => {
@@ -13534,6 +13583,9 @@ body.arcade-fs-ios body::after { display:none !important; }
           // PRIVACY-001: the Founder's app moves every member's private fields out
           // of their public profile (once the new rules are deployed; ≤ every 12 h).
           setTimeout(() => { if (typeof window.snxPrivacyMigrateAll === 'function') window.snxPrivacyMigrateAll(); }, 20000);
+          // LIVE-FIX-001: the Founder's app also clears live rooms that ended
+          // more than a day ago (at most every 12 h).
+          setTimeout(() => { if (typeof window.snxLiveCleanupAll === 'function') window.snxLiveCleanupAll(); }, 35000);
           // ── Stage 2B: Feed is now stable — trigger speculative prefetch ──
           // This fires AFTER all critical Feed init is complete, so prefetch
           // cannot compete with startup resources.  SNXFeatureLoader uses
@@ -31590,7 +31642,7 @@ window.switchAdminTab = function(tab) {
 <script src="profile-theme.js?v=SNS-2026-ALBUM-PRIVACY-001"></script>
 
 <!-- ── Shadow Nexus Platform Upgrade (Status, Announcements, Search, Security, Maintenance, Audit) ── -->
-<script src="shadow-nexus-upgrade.js?v=SNS-2026-PRIVACY-001"></script>
+<script src="shadow-nexus-upgrade.js?v=SNS-2026-LIVE-FIX-001"></script>
 
 
 <!-- ████████████████████████████████████████████████████████████
@@ -32035,8 +32087,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-PRIVACY-001';
-  var SW_VER   = 'v116';
+  var BUILD_ID = 'SNS-2026-LIVE-FIX-001';
+  var SW_VER   = 'v117';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32314,10 +32366,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-PRIVACY-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-LIVE-FIX-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v116' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v117' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32432,8 +32484,8 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-PRIVACY-001';
-  var _SNX_SW_VER   = 'v116';
+  var _SNX_BUILD    = 'SNS-2026-LIVE-FIX-001';
+  var _SNX_SW_VER   = 'v117';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
 
@@ -34091,7 +34143,7 @@ window.snxFounderPanelCleanup = (function() {
      Must load AFTER snx-adaptive-performance.js so getPerfMode() works.
      Build: SNS-2026-STAGE2B-001
      ═══════════════════════════════════════════════════════════ -->
-<script src="snx-feature-loader.js?v=SNS-2026-STAGE2B-001"></script>
+<script src="snx-feature-loader.js?v=SNS-2026-LIVE-FIX-001"></script>
 <!-- Shadow Nexus TV creator credit on profiles (small, read-only; removable) -->
 <script src="snx-tv-credit.js?v=SNS-2026-TV-CREDIT-001" defer></script>
 

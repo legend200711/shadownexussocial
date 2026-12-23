@@ -114,7 +114,7 @@
         'snx-sfu.js'
       ],
       esModules: [
-        'live.js?v=SNS-2026-LIVE-010'
+        'live.js?v=SNS-2026-LIVE-FIX-001'
       ],
       init: null
     },
@@ -144,7 +144,7 @@
         'snx-tv-submit.js?v=SNS-2026-TV-MODERATE-001',
         'snx-tv-review.js?v=SNS-2026-PUSH-001',
         'snx-tv-schedule.js?v=SNS-2026-PUSH-001',
-        'snx-tv-live.js?v=SNS-2026-TV-LIVE-001'
+        'snx-tv-live.js?v=SNS-2026-LIVE-FIX-001'
       ],
       esModules: [],
       init: null  // SNXTv.pageOpen() is called by navTo() after the feature loads

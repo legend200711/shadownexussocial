@@ -617,6 +617,15 @@ service cloud.firestore {
     //
     //   requestId = "{liveId}_{viewerUid}"
 
+    // LIVE-FIX-001: a live room id is <host uid, first 20 chars (all of it
+    // for older rooms)>_<time>. True when hostId is the host of liveId.
+    function boxRequestHostMatchesRoom(liveId, hostId) {
+      let p = liveId.split('_')[0];
+      return liveId is string && hostId is string
+        && p.size() >= 20 && p.matches('^[A-Za-z0-9]+$')
+        && hostId.matches('^' + p + '.*$');
+    }
+
     match /boxRequests/{requestId} {
       // Viewer (requester) can read their own request
       allow read: if isSignedIn()
@@ -624,16 +633,25 @@ service cloud.firestore {
             || request.auth.uid == resource.data.hostId
             || isFounder());
 
-      // Any signed-in (non-anonymous) user can create a request for themselves
+      // Any signed-in (non-anonymous) user can create a request for themselves.
+      // LIVE-FIX-001: a new request must be 'pending', its id must be
+      // <liveId>_<viewer uid>, and hostId must be the room's real host. Room
+      // ids start with the host's uid (its first 20 characters, or all of it
+      // for older rooms), so a viewer can't name themselves as the "host" of
+      // someone else's room and then approve their own request.
       allow create: if isSignedIn()
         && request.auth.token.firebase.sign_in_provider != 'anonymous'
-        && request.resource.data.viewerId == request.auth.uid;
+        && request.resource.data.viewerId == request.auth.uid
+        && request.resource.data.get('status', 'pending') == 'pending'
+        && requestId == request.resource.data.liveId + '_' + request.auth.uid
+        && boxRequestHostMatchesRoom(request.resource.data.liveId, request.resource.data.hostId);
 
-      // Host can update status (accept/decline); viewer cannot change status
+      // LIVE-FIX-001: only the host may accept or decline. (Before this the
+      // viewer could also change the status, i.e. approve themselves.)
       allow update: if isSignedIn()
-        && (request.auth.uid == resource.data.hostId
-            || request.auth.uid == resource.data.viewerId)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+        && request.auth.uid == resource.data.hostId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['accepted', 'declined'];
 
       // Viewer or host can delete (cleanup); Founder can always delete
       allow delete: if isSignedIn()
