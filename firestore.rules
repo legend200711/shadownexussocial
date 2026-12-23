@@ -648,10 +648,11 @@ service cloud.firestore {
 
       // LIVE-FIX-001: only the host may accept or decline. (Before this the
       // viewer could also change the status, i.e. approve themselves.)
+      // GUESTBOX-001: 'full' = declined because all four guest boxes are taken.
       allow update: if isSignedIn()
         && request.auth.uid == resource.data.hostId
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-        && request.resource.data.status in ['accepted', 'declined'];
+        && request.resource.data.status in ['accepted', 'declined', 'full'];
 
       // Viewer or host can delete (cleanup); Founder can always delete
       allow delete: if isSignedIn()

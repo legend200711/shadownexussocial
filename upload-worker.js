@@ -160,6 +160,39 @@ async function _signSnxToken(secret, payload) {
   return payloadB64 + '.' + sigB64;
 }
 
+// ── [GUESTBOX-001] Live room roles, checked on the server ───────────────────
+// The Realtime Database is the source of truth: liveRooms/{roomId}.hostId is
+// set by the host when the room is created (database rules: only the creator
+// can set it), and liveRooms/{roomId}/guests/{0-3} holds the guests the host
+// accepted (only the host can write it). liveRooms is publicly readable, so
+// no credentials are needed. Previously the worker trusted the app: anyone
+// asking with canPublish=true got a guest publishing token, and the KV
+// host record could be claimed by whoever registered the room name first.
+const SNX_RTDB_URL_DEFAULT = 'https://horr-a08f4-default-rtdb.firebaseio.com';
+const SNX_ROOM_NAME_RE = /^[A-Za-z0-9_-]{1,100}$/;
+
+async function _snxLiveRoom(env, roomName) {
+  if (!SNX_ROOM_NAME_RE.test(roomName || '')) return null;
+  const base = (env.FIREBASE_DATABASE_URL || SNX_RTDB_URL_DEFAULT).replace(/\/+$/, '');
+  try {
+    const r = await fetch(base + '/liveRooms/' + roomName + '.json');
+    if (!r.ok) return null;
+    const room = await r.json();
+    return (room && typeof room === 'object') ? room : null;
+  } catch (_) { return null; }
+}
+
+// 'host' | 'guest' | 'viewer' | null (room missing or not live)
+function _snxLiveRoleIn(room, uid) {
+  if (!room || room.status !== 'live') return null;
+  if (room.hostId && room.hostId === uid) return 'host';
+  const g = room.guests || {};
+  for (const k of Object.keys(g)) {
+    if (/^[0-3]$/.test(k) && g[k] && g[k].uid === uid) return 'guest';
+  }
+  return 'viewer';
+}
+
 // ── POST /snx-live/room ───────────────────────────────────────────────────────
 // Host pre-registers a Live room so the Worker can record the roomId→hostId
 // mapping for downstream authorization checks (remove-guest, end-live, etc.).
@@ -237,19 +270,19 @@ async function handleSnxLiveToken(request, env, cors, sec) {
       { status: 403, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
   }
 
-  // Determine role — host if canPublish and is registered host for this room; else guest or viewer
-  let role = 'viewer';
-  if (canPublish) {
-    // Check KV for host registration (best-effort; falls back to 'guest' for accepted guests)
-    if (env.SNX_LIVE_KV) {
-      try {
-        const roomData = await env.SNX_LIVE_KV.get('room:' + roomName, { type: 'json' });
-        role = (roomData && roomData.hostId === verifiedUid) ? 'host' : 'guest';
-      } catch { role = 'guest'; }
-    } else {
-      role = 'guest';   // no KV — caller is trusted to send canPublish=true only for accepted guests
-    }
+  // GUESTBOX-001: the role comes from the database, never from the app.
+  // Publishing is only for the room's host and for guests the host accepted.
+  const room = await _snxLiveRoom(env, roomName);
+  const actual = _snxLiveRoleIn(room, verifiedUid);
+  if (!actual) {
+    return new Response(JSON.stringify({ error: 'This live room is not live' }),
+      { status: 404, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
   }
+  if (canPublish && actual === 'viewer') {
+    return new Response(JSON.stringify({ error: 'Not approved to publish in this room' }),
+      { status: 403, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
+  }
+  const role = canPublish ? actual : 'viewer';
 
   const now = Math.floor(Date.now() / 1000);
   const payload = {
@@ -257,7 +290,9 @@ async function handleSnxLiveToken(request, env, cors, sec) {
     roomId: roomName,
     role,
     iat:    now,
-    exp:    now + 6 * 3600,   // 6-hour validity
+    // A guest token is only good for joining soon after approval, so a guest
+    // the host removed can't come back later with it. Host / viewer: 6 h.
+    exp:    now + (role === 'guest' ? 10 * 60 : 6 * 3600),
   };
 
   const token = await _signSnxToken(secret, payload);
@@ -292,15 +327,12 @@ async function handleSnxLiveRemoveGuest(request, env, cors, sec) {
       { status: 400, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
   }
 
-  // Verify caller is the host of this room
-  if (env.SNX_LIVE_KV) {
-    try {
-      const roomData = await env.SNX_LIVE_KV.get('room:' + roomName, { type: 'json' });
-      if (!roomData || roomData.hostId !== verifiedUid) {
-        return new Response(JSON.stringify({ error: 'Forbidden: only the host can remove guests' }),
-          { status: 403, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
-      }
-    } catch (_) {}   // if KV unavailable, pass through (media server double-checks role from token)
+  // Verify caller is the host of this room (GUESTBOX-001: from the database;
+  // previously this passed whenever KV was missing or unreadable)
+  const room = await _snxLiveRoom(env, roomName);
+  if (_snxLiveRoleIn(room, verifiedUid) !== 'host') {
+    return new Response(JSON.stringify({ error: 'Forbidden: only the host can remove guests' }),
+      { status: 403, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
   }
 
   // The media server is notified via HOST_REMOVE_GUEST WebSocket message, which is

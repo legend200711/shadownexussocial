@@ -323,6 +323,129 @@ async function _cleanupOwnOldRooms(userId, db) {
   } catch (e) { _log('[CLEANUP] own rooms skipped: ' + (e && e.message)); return 0; }
 }
 
+/* ── [GUESTBOX-001] Guest boxes for viewers (P2P) ───────────────────────────
+   The host forwards each guest through one of four slots on the viewer's
+   connection; liveRooms/{roomId}/guests says who is in which slot. Viewers
+   (and guests on stage, who are viewers too) draw a box per guest, and go
+   back to the single host video when the last guest leaves. */
+const _vg = { roomId: null, myUid: null, slots: {}, streams: [null, null, null, null], slotMids: null, boxMode: false };
+
+function _vgStart(roomId, db, myUid) {
+  _vg.roomId = roomId; _vg.myUid = myUid || null; _vg.slots = {};
+  _vg.streams = [null, null, null, null]; _vg.slotMids = null; _vg.boxMode = false;
+  if (!db || !roomId) return;
+  const gRef = ref(db, 'liveRooms/' + roomId + '/guests');
+  const unsub = onValue(gRef, snap => {
+    if (_vg.roomId !== roomId) return;
+    _vg.slots = snap.val() || {};
+    _vgRender();
+  }, err => console.warn('[SNX-GUESTBOX] guest list unavailable:', err && err.message));
+  if (Array.isArray(_S.viewUnsubs)) _S.viewUnsubs.push(() => { try { unsub(); } catch (_) {} if (_vg.roomId === roomId) _vg.roomId = null; });
+}
+
+// Route a slot track to its guest stream. Returns true when handled.
+function _vgRouteTrack(event) {
+  const mid = event && event.transceiver ? event.transceiver.mid : null;
+  if (!_vg.slotMids || mid == null || _vg.slotMids[mid] === undefined) return false;
+  const slot = _vg.slotMids[mid];
+  const ms = _vg.streams[slot] || (_vg.streams[slot] = new MediaStream());
+  if (!ms.getTracks().includes(event.track)) ms.addTrack(event.track);
+  event.track.addEventListener('unmute', () => _vgRender());
+  event.track.addEventListener('mute',   () => _vgRender());
+  _vgRender();
+  return true;
+}
+
+// Host-only tracks of the viewer connection (excludes guest slots).
+function _vgHostTracks(pc) {
+  if (!pc || !pc.getTransceivers) return [];
+  return pc.getTransceivers()
+    .filter(t => !(_vg.slotMids && t.mid != null && _vg.slotMids[t.mid] !== undefined))
+    .map(t => t.receiver && t.receiver.track)
+    .filter(t => t && t.readyState !== 'ended');
+}
+
+function _vgRender() {
+  if (!_vg.roomId) return;
+  const stage = _getStage();
+  if (!stage || stage.classList.contains('is-host')) return;
+  const onGuestStage = _guestStageActive;
+
+  const entries = [];
+  for (let i = 0; i < MAX_GUEST_BOXES; i++) {
+    const g = _vg.slots[i] || _vg.slots[String(i)];
+    if (g && g.uid && g.uid !== _vg.myUid) entries.push({ slot: i, g });
+  }
+  const want = new Set(entries.map(e => e.g.uid));
+
+  // Remove boxes of guests who left
+  [..._boxState.values()].forEach(b => { if (b.role === 'guest' && !want.has(b.uid)) window.snxBoxManager.removeGuest(b.uid); });
+
+  if (!entries.length) {
+    if (!onGuestStage && _vg.boxMode) _vgCollapseToSolo();
+    return;
+  }
+  if (!onGuestStage && !_vg.boxMode) _vgEnterBoxMode();
+
+  entries.forEach(({ slot, g }) => {
+    if (!_boxState.has(g.uid)) window.snxBoxManager.addGuest(g.uid, g.name || 'Guest', g.avatar || '');
+    const box = _boxState.get(g.uid);
+    if (!box) return;
+    const ms = _vg.streams[slot];
+    const v = ms && ms.getVideoTracks()[0];
+    const flowing = v && !v.muted && v.readyState === 'live';
+    if (g.state === 'reconnecting') {
+      _setBxState(g.uid, 'reconnecting');
+    } else if (flowing || (ms && g.cam === false && g.state === 'live')) {
+      if (box.videoEl.srcObject !== ms) window.snxBoxManager.setGuestStream(g.uid, ms);
+      else if (box.state !== 'ready') _setBxState(g.uid, 'ready');
+    } else {
+      _setBxState(g.uid, 'connecting');
+    }
+    _setBoxMedia(g.uid, g.mic, g.cam);
+  });
+  if (onGuestStage) _recalcGuestLayout(); else _recalcLayout();
+}
+
+// Single host video → box grid (host box + guest boxes).
+function _vgEnterBoxMode() {
+  const solo = _el('snxLiveViewerVideo');
+  const hostStream = (solo && solo.srcObject) || (_S.viewPc ? new MediaStream(_vgHostTracks(_S.viewPc)) : null);
+  _boxState.forEach(b => { if (b.el && b.el.parentNode) b.el.parentNode.removeChild(b.el); });
+  _boxState.clear();
+  _ensureBoxGrid();
+  const hnEl = document.querySelector('.snx-live-stage:not(.is-host) .snx-live-host-name');
+  const hostBox = _buildBox('_host_', (hnEl && hnEl.textContent.trim()) || '', 'host');
+  const grid = document.querySelector('.snx-live-stage:not(.is-host) .snx-live-boxes') || document.querySelector('.snx-live-boxes');
+  if (grid) grid.appendChild(hostBox.el);
+  _boxState.set('_host_', hostBox);
+  if (hostStream) {
+    hostBox.videoEl.srcObject = hostStream;
+    hostBox.videoEl.muted = false;
+    hostBox.videoEl.play().catch(() => {});
+    _setBxState('_host_', 'ready');
+  }
+  if (solo) { solo.style.display = 'none'; try { solo.pause(); } catch (_) {} }   // no double host audio
+  _vg.boxMode = true;
+}
+
+// Box grid → single host video (last guest left).
+function _vgCollapseToSolo() {
+  const hostBox = _boxState.get('_host_');
+  const hostStream = hostBox ? hostBox.videoEl.srcObject : null;
+  _boxState.forEach(b => { if (b.el && b.el.parentNode) b.el.parentNode.removeChild(b.el); });
+  _boxState.clear();
+  const solo = _el('snxLiveViewerVideo');
+  if (solo) {
+    if (hostStream && !solo.srcObject) solo.srcObject = hostStream;
+    solo.style.display = '';
+    solo.play().catch(() => {});
+  }
+  const stage = _getStage();
+  if (stage) { delete stage.dataset.boxes; delete stage.dataset.layout; }
+  _vg.boxMode = false;
+}
+
 /* ══════════════════════════════════════════════════════════
    MODULE STATE
 ════════════════════════════════════════════════════════════ */
@@ -1023,6 +1146,11 @@ async function _hostConnectViewer(viewerId, roomId, localStream, db) {
   localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
   _hLog('tracks-added', 'viewerId=' + viewerId);
 
+  // GUESTBOX-001: four guest slots on every viewer connection, so viewers
+  // (and guests on stage) see the guest boxes. Empty slots send nothing.
+  _hostAddSlotTransceivers(pc);
+  _hostApplyAllSlotsToPc(pc);
+
   const sigPath = 'liveSignaling/' + roomId + '/' + viewerId;
 
   // ── ICE candidate publishing: push-keyed children (one key per candidate) ──
@@ -1044,6 +1172,7 @@ async function _hostConnectViewer(viewerId, roomId, localStream, db) {
 
   pc.onconnectionstatechange = () => {
     _hLog('connection-state', pc.connectionState + ' viewerId=' + viewerId);
+    if (pc.connectionState === 'connected') _hostApplyAllSlotsToPc(pc);   // bitrate caps need a negotiated sender
     if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
       _cleanHostPeer(viewerId, db, roomId);
     }
@@ -1069,7 +1198,8 @@ async function _hostConnectViewer(viewerId, roomId, localStream, db) {
   }
 
   try {
-    await set(ref(db, sigPath + '/offer'), { type: offer.type, sdp: offer.sdp });
+    // slotMids tells the viewer which tracks belong to which guest slot
+    await set(ref(db, sigPath + '/offer'), { type: offer.type, sdp: offer.sdp, slotMids: _hostSlotMids(pc) });
     _hLog('offer-written', 'viewerId=' + viewerId);
   } catch (e) {
     _hErr('offer-written', e, sigPath + '/offer', roomId);
@@ -1528,6 +1658,7 @@ async function _openViewerScreen(roomId) {
   // can let each viewer write only their own presence/signaling entry.
   const sessId = (user && user.uid ? user.uid + '_' : '') + _uid();
   _S.viewRoomId = roomId;
+  _vgStart(roomId, db, user && user.uid);   // GUESTBOX-001: guest boxes for viewers
   _S.viewSessId = sessId;
   _S.viewUnsubs = [];
 
@@ -1621,6 +1752,7 @@ async function _openViewerScreen(roomId) {
 
   const offerCb = onValue(offerRef, async (s) => {
     if (!s.exists() || pc) return;   // process offer only once
+    _vg.slotMids = (s.val() && s.val().slotMids) || null;   // GUESTBOX-001
     _vLog('offer-received', 'roomId=' + roomId);
     _setViewerStatus('negotiating');
 
@@ -1633,11 +1765,30 @@ async function _openViewerScreen(roomId) {
       const remoteStream = new MediaStream();
       pc.ontrack = (event) => {
         _vLog('ontrack', 'kind=' + event.track.kind + ' roomId=' + roomId);
+        if (_vgRouteTrack(event)) return;   // a guest slot track, not the host's
         event.streams.forEach(stream => {
           stream.getTracks().forEach(t => {
             if (!remoteStream.getTracks().includes(t)) remoteStream.addTrack(t);
           });
         });
+        // GUESTBOX-001: guests already on stage → the host plays in the host
+        // box, not in the (hidden) single video, so audio is never doubled.
+        if (_vg.boxMode && !_guestStageActive) {
+          const hb = _boxState.get('_host_');
+          if (hb) {
+            if (hb.videoEl.srcObject !== remoteStream) {
+              hb.videoEl.srcObject = remoteStream;
+              hb.videoEl.muted = false;
+              hb.videoEl.play().catch(() => {});
+            }
+            _setBxState('_host_', 'ready');
+          }
+          const solo = _el('snxLiveViewerVideo');
+          if (solo && !solo.srcObject) solo.srcObject = remoteStream;   // for collapse back to solo
+          _clearViewerTimeout();
+          _setViewerStatus('playing');
+          return;
+        }
         const video = _el('snxLiveViewerVideo');
         if (video) {
           if (video.srcObject !== remoteStream) {
@@ -2228,7 +2379,7 @@ function _buildBox(uid, name, role) {
   label.className = 'snx-box-label';
   label.textContent = role === 'host'
     ? ('★ HOST' + (name ? ' • ' + name : ''))
-    : _esc(name || 'Guest');
+    : (name || 'Guest');   // textContent — no HTML escaping needed (was shown as &amp;)
   el.appendChild(label);
 
   // Connecting overlay
@@ -2240,11 +2391,19 @@ function _buildBox(uid, name, role) {
     '<div class="snx-box-conn-text">Connecting…</div>';
   el.appendChild(connEl);
 
-  // Cam-off overlay
+  // Cam-off overlay (GUESTBOX-001: shows the person's initial)
   const camOffEl = document.createElement('div');
   camOffEl.className = 'snx-box-cam-off';
-  camOffEl.innerHTML = '<span class="snx-box-cam-off-icon">📷</span><span>Camera off</span>';
+  camOffEl.innerHTML = '<span class="snx-box-cam-off-avatar">' + _esc(((name || '?').trim()[0] || '?').toUpperCase()) + '</span>' +
+    '<span class="snx-box-cam-off-icon">📷</span><span>Camera off</span>';
   el.appendChild(camOffEl);
+
+  // Mic-muted badge (GUESTBOX-001)
+  const micOffEl = document.createElement('div');
+  micOffEl.className = 'snx-box-mic-off';
+  micOffEl.setAttribute('aria-label', 'Microphone muted');
+  micOffEl.textContent = '🔇';
+  el.appendChild(micOffEl);
 
   // Disconnected overlay
   const discEl = document.createElement('div');
@@ -2311,10 +2470,26 @@ function _setBxState(uid, state) {
       disc.classList.add('show');
       const txt = disc.querySelector('.snx-box-disconnected-text');
       if (txt) txt.textContent = 'CONNECTION FAILED';
+    } else if (state === 'reconnecting') {
+      disc.classList.add('show');
+      const txt = disc.querySelector('.snx-box-disconnected-text');
+      if (txt) txt.textContent = 'Reconnecting…';
     } else {
       disc.classList.remove('show');
     }
   }
+}
+
+// ── Mic / camera indicators on a box (GUESTBOX-001) ──
+function _setBoxMedia(uid, mic, cam) {
+  const box = _boxState.get(uid);
+  if (!box) return;
+  const m = box.el.querySelector('.snx-box-mic-off');
+  if (m) m.classList.toggle('show', mic === false);
+  const c = box.el.querySelector('.snx-box-cam-off');
+  if (c) c.classList.toggle('show', cam === false);
+  box.el.dataset.mic = mic === false ? 'off' : 'on';
+  box.el.dataset.cam = cam === false ? 'off' : 'on';
 }
 
 // ── Recalculate data-boxes + data-layout on stage element ──
@@ -2563,34 +2738,46 @@ async function _viewerSendRequest(roomId, db, btn) {
   if (_S.viewReqUnsub) { try { _S.viewReqUnsub(); } catch (_) {} _S.viewReqUnsub = null; }
 
   const reqDocRef = fs.doc(fs.db, 'boxRequests', requestId);
-  _S.viewReqUnsub = fs.onSnapshot(reqDocRef, async snap => {
-    if (!snap.exists()) return;
-    const status = snap.data().status;
-    console.log('[BoxRequest] Viewer status update:', status);
 
+  // GUESTBOX-001: one handler for the host's answer, fed by Firestore and by
+  // the RTDB copy (so a Firestore listener failure no longer leaves the
+  // viewer waiting forever). Each answer is acted on once.
+  let answered = false;
+  const unsubs = [];
+  const stopWatching = () => { unsubs.splice(0).forEach(fn => { try { fn(); } catch (_) {} }); };
+  const resetBtn = () => { btn.dataset.reqPending = ''; btn.textContent = '🎙 Request to Join'; btn.disabled = false; };
+  async function onStatus(status, source) {
+    if (answered || !status || status === 'pending') return;
+    answered = true;
+    stopWatching();
+    console.log('[BoxRequest] Viewer status update:', status, '(' + source + ')');
     if (status === 'accepted') {
       btn.textContent = '✅ Request Accepted!';
       btn.disabled = true;
       if (typeof toastNotification === 'function') toastNotification('✅ Your request was accepted!');
-      if (_S.viewReqUnsub) { try { _S.viewReqUnsub(); } catch (_) {} _S.viewReqUnsub = null; }
-      // ── GUEST BOX HANDOFF ──
       console.log('[SNX-GUEST] accepted — starting guest media + signaling');
       _guestJoinAsViewer(roomId, db, btn);
-
-    } else if (status === 'declined') {
-      btn.dataset.reqPending = '';
-      btn.textContent = '🎙 Request to Join';
-      btn.disabled = false;
-      if (typeof toastNotification === 'function') toastNotification('❌ Your request was declined.');
-      if (_S.viewReqUnsub) { try { _S.viewReqUnsub(); } catch (_) {} _S.viewReqUnsub = null; }
-      // Clean up local Firestore doc
-      try { await fs.deleteDoc(reqDocRef); } catch (_) {}
-      // Clean up RTDB
-      try { await remove(ref(db, 'guestRequests/' + roomId + '/' + user.uid)); } catch (_) {}
+      return;
     }
+    resetBtn();
+    if (typeof toastNotification === 'function') {
+      toastNotification(status === 'full'
+        ? '⚠️ All 4 guest boxes are full right now. Try again later.'
+        : '❌ Your request was declined.');
+    }
+    try { await fs.deleteDoc(reqDocRef); } catch (_) {}
+    try { await remove(ref(db, 'guestRequests/' + roomId + '/' + user.uid)); } catch (_) {}
+  }
+
+  unsubs.push(fs.onSnapshot(reqDocRef, snap => {
+    if (snap.exists()) onStatus(snap.data().status, 'firestore');
   }, err => {
-    console.error('[BoxRequest] Status snapshot error:', err.code, err.message);
-  });
+    console.error('[BoxRequest] Status snapshot error:', err.code, err.message, '— still watching the RTDB copy');
+  }));
+  unsubs.push(onValue(ref(db, 'guestRequests/' + roomId + '/' + user.uid + '/status'), snap => {
+    if (snap.exists()) onStatus(snap.val(), 'rtdb');
+  }, () => {}));
+  _S.viewReqUnsub = stopWatching;
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -2631,43 +2818,20 @@ function _startHostRequestListener(roomId, hostUid, db) {
           d.viewerProfileImage || '',
           /* onAccept */ async (uid) => {
             console.log('[BoxRequest] Host accepting:', uid);
-            // Update Firestore status → accepted
-            try {
-              await fs.updateDoc(fs.doc(fs.db, 'boxRequests', reqId), { status: 'accepted' });
-              console.log('[BoxRequest] Firestore boxRequest → accepted');
-            } catch (e) {
-              console.error('[BoxRequest] Could not update boxRequest (accepted):', e.code, e.message);
-            }
-            // Update RTDB status → accepted
-            try { await update(ref(db, 'guestRequests/' + roomId + '/' + uid), { status: 'accepted' }); } catch (_) {}
             if (_S.hostShownReqs) _S.hostShownReqs.delete(uid);
-            // ── GUEST BOX HANDOFF ──
-            console.log('[SNX-HOST-GUEST] accept complete — starting host guest peer for uid:', uid);
-            _hostAcceptGuest(uid, { name: d.viewerName || 'Guest', avatar: d.viewerProfileImage || '' }, roomId, db);
+            // GUESTBOX-001: slot reserved first; 'full' when all four are in use
+            await _hostHandleAccept(uid, { name: d.viewerName || 'Guest', avatar: d.viewerProfileImage || '' }, roomId, db, reqId);
           },
           /* onDecline */ async (uid) => {
             console.log('[BoxRequest] Host declining:', uid);
-            // Update Firestore status → declined
-            try {
-              await fs.updateDoc(fs.doc(fs.db, 'boxRequests', reqId), { status: 'declined' });
-              console.log('[BoxRequest] Firestore boxRequest → declined');
-            } catch (e) {
-              console.error('[BoxRequest] Could not update boxRequest (declined):', e.code, e.message);
-            }
-            // Update RTDB status → declined, then remove after 5s
-            try { await update(ref(db, 'guestRequests/' + roomId + '/' + uid), { status: 'declined' }); } catch (_) {}
-            setTimeout(async () => {
-              try { await remove(ref(db, 'guestRequests/' + roomId + '/' + uid)); } catch (_) {}
-              if (fs.deleteDoc) {
-                try { await fs.deleteDoc(fs.doc(fs.db, 'boxRequests', reqId)); } catch (_) {}
-              }
-            }, 5000);
             if (_S.hostShownReqs) _S.hostShownReqs.delete(uid);
+            await _hostAnswerRequest(uid, roomId, db, reqId, 'declined');
           }
         );
       });
     }, err => {
-      console.error('[BoxRequest] Host Firestore listener error:', err.code, err.message);
+      console.error('[BoxRequest] Host Firestore listener error:', err.code, err.message, '— switching to RTDB requests');
+      if (_S.hostRoomId === roomId) _startRtdbRequestListener();
     });
 
     _S.hostReqUnsub = () => {
@@ -2677,6 +2841,15 @@ function _startHostRequestListener(roomId, hostUid, db) {
     console.log('[BoxRequest] Host request listener started (Firestore) — roomId:', roomId);
 
   } else {
+    _startRtdbRequestListener();
+  }
+
+  // GUESTBOX-001: the RTDB copy of requests, used when Firestore is missing
+  // or its listener fails (previously a Firestore error stopped requests
+  // from reaching the host without any fallback).
+  function _startRtdbRequestListener() {
+    if (_S.hostReqUnsub) { try { _S.hostReqUnsub(); } catch (_) {} _S.hostReqUnsub = null; }
+    _S.hostShownReqs = _S.hostShownReqs || new Set();
     // ── Fallback: RTDB guestRequests ──
     console.warn('[BoxRequest] Firestore unavailable — using RTDB fallback for host request listener');
     const rtdbReqRef = ref(db, 'guestRequests/' + roomId);
@@ -2692,37 +2865,26 @@ function _startHostRequestListener(roomId, hostUid, db) {
 
         console.log('[BoxRequest] Host received RTDB request from:', viewerUid, 'name:', req.name);
         const reqId = req.requestId || (roomId + '_' + viewerUid);
-        const fs2 = window._snxFirestore;
 
         window.snxBoxManager.showRequestCard(
           viewerUid,
           req.name || 'Guest',
           req.avatar || '',
           async (uid) => {
-            try { await update(ref(db, 'guestRequests/' + roomId + '/' + uid), { status: 'accepted' }); } catch (_) {}
-            if (fs2 && fs2.updateDoc && fs2.doc && fs2.db) {
-              try { await fs2.updateDoc(fs2.doc(fs2.db, 'boxRequests', reqId), { status: 'accepted' }); } catch (_) {}
-            }
             if (_S.hostShownReqs) _S.hostShownReqs.delete(uid);
-            console.log('[SNX-HOST-GUEST] accept (RTDB fallback) — starting host guest peer for uid:', uid);
-            _hostAcceptGuest(uid, { name: req.name || 'Guest', avatar: req.avatar || '' }, roomId, db);
+            console.log('[SNX-HOST-GUEST] accept (RTDB fallback) — uid:', uid);
+            await _hostHandleAccept(uid, { name: req.name || 'Guest', avatar: req.avatar || '' }, roomId, db, reqId);
           },
           async (uid) => {
-            try { await update(ref(db, 'guestRequests/' + roomId + '/' + uid), { status: 'declined' }); } catch (_) {}
-            if (fs2 && fs2.updateDoc && fs2.doc && fs2.db) {
-              try { await fs2.updateDoc(fs2.doc(fs2.db, 'boxRequests', reqId), { status: 'declined' }); } catch (_) {}
-            }
-            setTimeout(async () => {
-              try { await remove(ref(db, 'guestRequests/' + roomId + '/' + uid)); } catch (_) {}
-            }, 5000);
             if (_S.hostShownReqs) _S.hostShownReqs.delete(uid);
+            await _hostAnswerRequest(uid, roomId, db, reqId, 'declined');
           }
         );
       });
     });
 
     _S.hostReqUnsub = () => {
-      try { off(rtdbReqRef, 'value', rtdbCb); } catch (_) {}
+      try { rtdbCb(); } catch (_) {}   // onValue() returns its own unsubscribe
       if (_S.hostShownReqs) _S.hostShownReqs.clear();
     };
     console.log('[BoxRequest] Host request listener started (RTDB fallback) — roomId:', roomId);
@@ -2936,14 +3098,26 @@ window.snxBoxManager = {
   getFocusedUid() { return _focusedUid; },
 };
 
+// ── Keep the host box mic badge in sync with the host mic button (GUESTBOX-001) ──
+document.addEventListener('click', (e) => {
+  if (!e.target || e.target.id !== 'snxLiveHostMicBtn') return;
+  setTimeout(() => {   // after the button's own handler has toggled it
+    const b = _boxState.get('_host_');
+    const m = b && b.el.querySelector('.snx-box-mic-off');
+    if (m) m.classList.toggle('show', e.target.classList.contains('off'));
+  }, 0);
+}, true);
+
 // ── Patch cam button to keep host box cam overlay in sync ──
 (function _watchHostCamBtn() {
   document.addEventListener('click', (e) => {
     if (!e.target || e.target.id !== 'snxLiveHostCamBtn') return;
-    Promise.resolve().then(() => {
+    // setTimeout, not a microtask: this capture listener runs BEFORE the
+    // button's own click handler, so a microtask read the old state.
+    setTimeout(() => {
       const camOn = !e.target.classList.contains('off');
       window.snxBoxManager.setHostCamState(camOn);
-    });
+    }, 0);
   }, true);
 })();
 
@@ -3001,7 +3175,142 @@ let _guestStageActive        = false;  // true when guest multi-box stage is ope
 let _guestStageSpeakerTimer  = null;   // active-speaker polling timer
 let _guestStageHostStream    = null;   // remote stream from host (received on guest's viewPc)
 
-const _MAX_GUEST_PEERS = 4;            // host: max simultaneous guest connections
+const _MAX_GUEST_PEERS = MAX_GUEST_BOXES;  // host: max simultaneous guest connections (4)
+
+/* ── [GUESTBOX-001] Guest slots ─────────────────────────────────────────────
+   The host owns four slots. A slot is reserved the moment the host taps
+   Accept — before any network call — so two quick accepts can never exceed
+   four. Each slot is published to liveRooms/{roomId}/guests/{0-3}; only the
+   host can write there (database rules), the rules allow only slots 0-3,
+   and the worker reads it to decide who may publish on the media server.
+   Viewers read it to draw guest boxes.
+     { uid, name, avatar, stream, mic, cam, state: connecting|live|reconnecting } */
+const _hostSlots = [null, null, null, null];
+const _GUEST_RECONNECT_GRACE_MS = 20000;   // a dropped guest keeps their slot this long
+const _GUEST_MAX_REJOINS        = 3;
+const _GUEST_FWD_MAX_BITRATE    = 350000;  // per forwarded guest video, bits/s
+
+function _hostSlotOf(uid)  { return _hostSlots.findIndex(x => x && x.uid === uid); }
+function _hostFreeSlot()   { return _hostSlots.findIndex(x => !x); }
+function _hostSlotCount()  { return _hostSlots.filter(Boolean).length; }
+
+// Publish one slot to the room (or remove it when empty).
+function _hostWriteSlot(slot) {
+  const db = _db(), roomId = _S.hostRoomId;
+  if (!db || !roomId || slot < 0) return Promise.resolve();
+  const x = _hostSlots[slot];
+  const r = ref(db, 'liveRooms/' + roomId + '/guests/' + slot);
+  if (!x) return remove(r).catch(() => {});
+  return set(r, {
+    uid: x.uid, name: String(x.name || 'Guest').slice(0, 60), avatar: String(x.avatar || '').slice(0, 500),
+    mic: x.mic !== false, cam: x.cam !== false, state: x.state || 'connecting', at: Date.now(),
+  }).catch(e => console.warn('[SNX-GUESTBOX] slot write failed:', e && e.message));
+}
+
+// Send a guest's media (or nothing) to every viewer through that slot's
+// pre-made senders. No renegotiation: replaceTrack only.
+function _hostForwardSlot(slot) {
+  const x = _hostSlots[slot];
+  const st = x && x.stream;
+  const v = st ? (st.getVideoTracks().find(t => t.readyState !== 'ended') || null) : null;
+  const a = st ? (st.getAudioTracks().find(t => t.readyState !== 'ended') || null) : null;
+  Object.values(_S.hostPeers || {}).forEach(pc => _hostApplySlotToPc(pc, slot, v, a));
+}
+function _hostApplySlotToPc(pc, slot, v, a) {
+  const tx = pc && pc._snxSlots && pc._snxSlots[slot];
+  if (!tx) return;
+  try { if (tx.tv.sender.track !== v) tx.tv.sender.replaceTrack(v).catch(() => {}); } catch (_) {}
+  try { if (tx.ta.sender.track !== a) tx.ta.sender.replaceTrack(a).catch(() => {}); } catch (_) {}
+  if (v) {
+    try {
+      const prm = tx.tv.sender.getParameters();
+      if (prm && prm.encodings && prm.encodings.length && prm.encodings[0].maxBitrate !== _GUEST_FWD_MAX_BITRATE) {
+        prm.encodings[0].maxBitrate = _GUEST_FWD_MAX_BITRATE;
+        tx.tv.sender.setParameters(prm).catch(() => {});
+      }
+    } catch (_) {}
+  }
+}
+// Add the four guest slots to a new viewer connection (before createOffer).
+function _hostAddSlotTransceivers(pc) {
+  pc._snxSlots = [];
+  for (let i = 0; i < MAX_GUEST_BOXES; i++) {
+    const ms = new MediaStream();   // one stream per slot keeps its audio and video in sync
+    const tv = pc.addTransceiver('video', { direction: 'sendonly', streams: [ms] });
+    const ta = pc.addTransceiver('audio', { direction: 'sendonly', streams: [ms] });
+    pc._snxSlots.push({ tv, ta });
+  }
+}
+function _hostSlotMids(pc) {
+  const m = {};
+  (pc._snxSlots || []).forEach((tx, i) => {
+    if (tx.tv.mid != null) m[tx.tv.mid] = i;
+    if (tx.ta.mid != null) m[tx.ta.mid] = i;
+  });
+  return m;
+}
+function _hostApplyAllSlotsToPc(pc) {
+  for (let i = 0; i < MAX_GUEST_BOXES; i++) {
+    const x = _hostSlots[i], st = x && x.stream;
+    _hostApplySlotToPc(pc, i,
+      st ? (st.getVideoTracks()[0] || null) : null,
+      st ? (st.getAudioTracks()[0] || null) : null);
+  }
+}
+
+// Update a guest's mic / camera indicators (host stage) and publish them.
+function _hostSetGuestMedia(uid, mic, cam) {
+  const slot = _hostSlotOf(uid);
+  if (slot < 0) return;
+  const x = _hostSlots[slot];
+  mic = mic !== false; cam = cam !== false;
+  _setBoxMedia(uid, mic, cam);
+  if (x.mic === mic && x.cam === cam) return;
+  x.mic = mic; x.cam = cam;
+  _hostWriteSlot(slot);
+}
+function _hostSetGuestSlotState(uid, state) {
+  const slot = _hostSlotOf(uid);
+  if (slot < 0 || _hostSlots[slot].state === state) return;
+  _hostSlots[slot].state = state;
+  _hostWriteSlot(slot);
+}
+
+// Write a host decision to the request (Firestore + RTDB backup).
+async function _hostAnswerRequest(uid, roomId, db, reqId, status) {
+  const fs = window._snxFirestore;
+  if (fs && fs.updateDoc && fs.doc && fs.db) {
+    try { await fs.updateDoc(fs.doc(fs.db, 'boxRequests', reqId), { status }); }
+    catch (e) { console.warn('[BoxRequest] could not set', status, e.code || e.message); }
+  }
+  try { await update(ref(db, 'guestRequests/' + roomId + '/' + uid), { status }); } catch (_) {}
+  if (status !== 'accepted') {
+    setTimeout(async () => {
+      try { await remove(ref(db, 'guestRequests/' + roomId + '/' + uid)); } catch (_) {}
+      if (fs && fs.deleteDoc) { try { await fs.deleteDoc(fs.doc(fs.db, 'boxRequests', reqId)); } catch (_) {} }
+    }, 5000);
+  }
+}
+
+// Host tapped Accept. Reserve a slot first (synchronously), publish it,
+// then tell the guest, then start the connection. Never more than four.
+async function _hostHandleAccept(uid, info, roomId, db, reqId) {
+  if (!uid || !roomId || !db) return;
+  if (_hostSlotOf(uid) >= 0 || _guestPeers.has(uid)) {
+    console.warn('[SNX-GUESTBOX] already on stage:', uid);
+    return;
+  }
+  const slot = _hostFreeSlot();
+  if (slot < 0) {
+    if (typeof toastNotification === 'function') toastNotification('⚠️ All 4 guest boxes are in use — remove a guest first.');
+    await _hostAnswerRequest(uid, roomId, db, reqId, 'full');
+    return;
+  }
+  _hostSlots[slot] = { uid, name: info.name || 'Guest', avatar: info.avatar || '', stream: null, mic: true, cam: true, state: 'connecting' };
+  await _hostWriteSlot(slot);                       // approval recorded where the server can check it
+  await _hostAnswerRequest(uid, roomId, db, reqId, 'accepted');
+  _hostAcceptGuest(uid, info, roomId, db);
+}
 
 /* ──────────────────────────────────────────────────────────
    HOST SIDE
@@ -3014,12 +3323,19 @@ const _MAX_GUEST_PEERS = 4;            // host: max simultaneous guest connectio
  */
 async function _hostAcceptGuest(guestUid, req, roomId, db) {
   if (!roomId || !guestUid || !db) return;
+  req = req || {};
 
-  // ── 4-guest cap ──
-  if (_guestPeers.size >= _MAX_GUEST_PEERS) {
-    console.warn('[SNX-HOST-GUEST] ALL GUEST BOXES ARE IN USE — max', _MAX_GUEST_PEERS, 'guests');
-    if (typeof toastNotification === 'function') toastNotification('⚠️ All guest boxes are in use.');
-    return;
+  // GUESTBOX-001: a slot must already be reserved by _hostHandleAccept.
+  // (Callers that skipped it get one here, or nothing when all four are taken.)
+  if (_hostSlotOf(guestUid) < 0) {
+    const free = _hostFreeSlot();
+    if (free < 0) {
+      console.warn('[SNX-HOST-GUEST] ALL GUEST BOXES ARE IN USE — max', _MAX_GUEST_PEERS, 'guests');
+      if (typeof toastNotification === 'function') toastNotification('⚠️ All guest boxes are in use.');
+      return;
+    }
+    _hostSlots[free] = { uid: guestUid, name: req.name || 'Guest', avatar: req.avatar || '', stream: null, mic: true, cam: true, state: 'connecting' };
+    _hostWriteSlot(free);
   }
 
   // ── Guard against duplicate ──
@@ -3029,142 +3345,100 @@ async function _hostAcceptGuest(guestUid, req, roomId, db) {
   }
 
   console.log('[DIAG-1] HOST ACCEPTS — roomId:', roomId, 'guestUid:', guestUid);
+  window.snxBoxManager.addGuest(guestUid, req.name || 'Guest', req.avatar || '');
 
-  // ── SFU path: guest connects directly to LiveKit room ───────────────────
-  // The SFU handles all media distribution.  The host's onParticipantJoined
-  // callback fires when the guest actually joins the room, and onTrackSubscribed
-  // fires when their media is ready.  We add the box in CONNECTING state here
-  // so the host sees it immediately; the SFU callbacks will update it to LIVE.
-  // No RTCPeerConnection or Firebase signaling offer/answer is needed.
+  // Clean up the Firestore request doc shortly after acceptance
+  const fs = window._snxFirestore;
+  const reqId = roomId + '_' + guestUid;
+  if (fs && fs.deleteDoc && fs.doc && fs.db) {
+    setTimeout(async () => {
+      try { await fs.deleteDoc(fs.doc(fs.db, 'boxRequests', reqId)); } catch (_) {}
+    }, 3000);
+  }
+
+  // ── SFU path: guest connects directly to the media server ───────────────
+  // The worker only gives the guest a publishing token because their uid is
+  // in liveRooms/{roomId}/guests (written by _hostHandleAccept).
   if (_sfuAvailable() && _S.hostSfuToken) {
     console.log('[SFU] hostAcceptGuest — SFU active; adding box, skipping P2P offer for:', guestUid);
-    // Add box in connecting state (idempotent — onParticipantJoined may also call this)
-    window.snxBoxManager.addGuest(guestUid, req.name || 'Guest', req.avatar || '');
-    // Track the guest so _hostCleanupGuest and the cap check work correctly
-    _guestPeers.set(guestUid, { pc: null, sigUnsub: null, connectTimer: null, name: req.name, avatar: req.avatar });
-    // Clean up Firestore boxRequest doc after short delay
-    const fs = window._snxFirestore;
-    const reqId = roomId + '_' + guestUid;
-    if (fs && fs.deleteDoc && fs.doc && fs.db) {
-      setTimeout(async () => {
-        try { await fs.deleteDoc(fs.doc(fs.db, 'boxRequests', reqId)); } catch (_) {}
-      }, 3000);
-    }
+    _guestPeers.set(guestUid, { pc: null, sigUnsub: null, connectTimer: null, graceTimer: null, name: req.name, avatar: req.avatar, rejoins: 0 });
     return;
   }
 
-  // ── P2P path (fallback when SFU is not active) ───────────────────────────
-  const sigRef  = ref(db, 'guestSignaling/' + roomId + '/' + guestUid);
-  const pc      = new RTCPeerConnection(_buildIceConfig());
+  _hostStartGuestPeer(guestUid, req, roomId, db);
+}
 
-  // ── DIAG STEP 7 — HOST GUEST PEER CREATED ──
-  console.log('[DIAG-7] HOST GUEST PEER CREATED — roomId:', roomId, 'guestUid:', guestUid,
-    'signalingState:', pc.signalingState, 'iceConnectionState:', pc.iceConnectionState);
+/**
+ * One P2P connection attempt with a guest (first join or a rejoin).
+ * The slot and the box stay; only the RTCPeerConnection is replaced.
+ */
+async function _hostStartGuestPeer(guestUid, req, roomId, db) {
+  const sigRef = ref(db, 'guestSignaling/' + roomId + '/' + guestUid);
+  const prev   = _guestPeers.get(guestUid);
+  if (prev) _hostClosePeerOnly(prev);
 
-  // ── FIX: Explicitly create recvonly transceivers BEFORE createOffer.
-  //    Do NOT rely on deprecated offerToReceiveVideo / offerToReceiveAudio.
-  //    These transceivers tell the browser to include both audio and video
-  //    m-lines in the offer SDP so the guest's tracks have a negotiated channel.
-  //    The host guest peer is RECEIVE-ONLY — we do not add host camera/mic here.
+  const pc = new RTCPeerConnection(_buildIceConfig());
+  // Registered immediately (synchronously) so timers, cleanup and the
+  // duplicate guard always see it — previously it was stored only after
+  // several awaits, so a fast failure could leave the guest half-connected.
+  const peer = {
+    pc, sigUnsub: null, connectTimer: null, graceTimer: null,
+    name: req.name, avatar: req.avatar,
+    rejoins: prev ? prev.rejoins : 0,
+    rejoinSeen: prev ? prev.rejoinSeen : null,
+    answered: false,
+  };
+  _guestPeers.set(guestUid, peer);
+  const current = () => _guestPeers.get(guestUid) === peer;
+
+  console.log('[DIAG-7] HOST GUEST PEER CREATED — roomId:', roomId, 'guestUid:', guestUid, 'attempt:', peer.rejoins + 1);
+
+  // Receive-only: the host does not send its camera on this connection.
   pc.addTransceiver('video', { direction: 'recvonly' });
   pc.addTransceiver('audio', { direction: 'recvonly' });
-  console.log('[DIAG-7] HOST recvonly TRANSCEIVERS ADDED — video: PASS, audio: PASS');
 
-  // Add to box manager immediately (connecting state — no stream yet)
-  window.snxBoxManager.addGuest(guestUid, req.name || 'Guest', req.avatar || '');
-  console.log('[SNX-HOST-GUEST] guest added to box (connecting) — roomId:', roomId, 'guestUid:', guestUid);
-
-  // ── CONNECTING timeout — 35 s: if still no connected state, mark as failed ──
-  let _connectTimer = setTimeout(() => {
-    _connectTimer = null;
-    if (_guestPeers.has(guestUid) && pc.connectionState !== 'connected') {
-      console.error('[DIAG] HOST CONNECTING TIMEOUT — roomId:', roomId, 'guestUid:', guestUid,
-        'connectionState:', pc.connectionState, 'iceConnectionState:', pc.iceConnectionState,
-        'signalingState:', pc.signalingState);
+  // ── CONNECTING timeout — 35 s ──
+  peer.connectTimer = setTimeout(() => {
+    peer.connectTimer = null;
+    if (current() && pc.connectionState !== 'connected') {
+      console.error('[DIAG] HOST CONNECTING TIMEOUT — guestUid:', guestUid, 'state:', pc.connectionState);
       window.snxBoxManager.setGuestState(guestUid, 'failed');
-      _hostCleanupGuest(guestUid, roomId, db);
+      _hostCleanupGuest(guestUid, roomId, db, 'failed');
     }
   }, 35000);
 
-  // ── ICE candidate publishing — push-keyed, queued until offer written ──
+  // ── ICE candidates — queued until the offer is written ──
   const pendingHostCands = [];
   let offerWritten = false;
-
   pc.onicecandidate = async ({ candidate }) => {
-    if (!candidate) return;
-    // ── DIAG STEP 18 — HOST ICE CANDIDATE WRITTEN ──
-    console.log('[DIAG-18] HOST ICE CANDIDATE WRITTEN — roomId:', roomId, 'guestUid:', guestUid,
-      'protocol:', candidate.protocol, 'type:', candidate.type);
-    if (!offerWritten) {
-      pendingHostCands.push(candidate.toJSON());
-      return;
-    }
-    try {
-      await set(push(ref(db, 'guestSignaling/' + roomId + '/' + guestUid + '/hostCandidates')), candidate.toJSON());
-    } catch (e) {
-      console.error('[DIAG-18] HOST ICE WRITE ERROR — roomId:', roomId, 'guestUid:', guestUid, e.message);
-    }
+    if (!candidate || !current()) return;
+    if (!offerWritten) { pendingHostCands.push(candidate.toJSON()); return; }
+    try { await set(push(ref(db, 'guestSignaling/' + roomId + '/' + guestUid + '/hostCandidates')), candidate.toJSON()); }
+    catch (e) { console.error('[DIAG-18] HOST ICE WRITE ERROR — guestUid:', guestUid, e.message); }
   };
 
-  // ── ontrack: guest stream arrived ──
-  // Each UID has its own persistent remoteStream so tracks from different
-  // guests are never mixed. Tracks are added additively — audio and video
-  // may arrive in separate ontrack events.
-  //
-  // setGuestStream() is called ONLY after a live video track exists.
-  // If only an audio track has arrived so far the box stays in CONNECTING
-  // state (no unexplained black rectangle).
+  // ── Guest media ──
+  // One persistent stream per attempt; the box shows it once a live video
+  // track exists. Each change is also forwarded to every viewer.
   const remoteStream = new MediaStream();
-  let   videoReadyTimer = null;
-
+  let videoReadyTimer = null;
   function _trySetGuestStream() {
-    // Require at least one video track that is not ended
+    if (!current()) return;
+    const slot = _hostSlotOf(guestUid);
+    if (slot >= 0) { _hostSlots[slot].stream = remoteStream; _hostForwardSlot(slot); }
     const videoTracks = remoteStream.getVideoTracks().filter(t => t.readyState !== 'ended');
-    if (!videoTracks.length) {
-      // ── DIAG STEP 29 — VIDEO TRACK NOT READY YET ──
-      console.log('[DIAG-29] VIDEO TRACK NOT READY — waiting, roomId:', roomId, 'guestUid:', guestUid,
-        'current tracks:', remoteStream.getTracks().map(t => t.kind + ':' + t.readyState).join(', '));
-      return;
-    }
-    // ── DIAG STEP 29 — VIDEO TRACK READY ──
-    console.log('[DIAG-29] VIDEO TRACK READY — roomId:', roomId, 'guestUid:', guestUid,
-      'videoTracks:', videoTracks.length,
-      'all tracks:', remoteStream.getTracks().map(t => t.kind + ':' + t.readyState).join(', '));
-    // ── DIAG STEP 30 — setGuestStream CALLED ──
-    console.log('[DIAG-30] setGuestStream CALLED — roomId:', roomId, 'guestUid:', guestUid,
-      'stream.id:', remoteStream.id, 'tracks:', remoteStream.getTracks().length);
+    if (!videoTracks.length) return;     // audio only so far — stay "connecting"
     window.snxBoxManager.setGuestStream(guestUid, remoteStream);
-    console.log('[DIAG-30] setGuestStream COMPLETE — roomId:', roomId, 'guestUid:', guestUid);
+    const x = slot >= 0 ? _hostSlots[slot] : null;
+    if (x) _setBoxMedia(guestUid, x.mic, x.cam);
   }
-
   pc.ontrack = (e) => {
     const track = e.track;
-    // Prevent duplicate track insertion into this guest's remote stream
-    if (remoteStream.getTracks().some(t => t.id === track.id)) return;
+    if (remoteStream.getTracks().some(t => t.id === track.id)) return;   // duplicate event
     remoteStream.addTrack(track);
-
-    if (track.kind === 'audio') {
-      // ── DIAG STEP 26 — HOST ontrack AUDIO ──
-      console.log('[DIAG-26] HOST ontrack AUDIO — roomId:', roomId, 'guestUid:', guestUid,
-        'readyState:', track.readyState, 'muted:', track.muted, 'enabled:', track.enabled);
-    } else if (track.kind === 'video') {
-      // ── DIAG STEP 27 — HOST ontrack VIDEO ──
-      console.log('[DIAG-27] HOST ontrack VIDEO — roomId:', roomId, 'guestUid:', guestUid,
-        'readyState:', track.readyState, 'muted:', track.muted, 'enabled:', track.enabled);
-    }
-    // ── DIAG STEP 28 — REMOTE STREAM ASSEMBLED ──
-    console.log('[DIAG-28] REMOTE STREAM ASSEMBLED — roomId:', roomId, 'guestUid:', guestUid,
-      'tracks:', remoteStream.getTracks().map(t => t.kind + ':' + t.readyState).join(', '));
-
-    // Re-evaluate readiness on a short debounce so that audio + video
-    // tracks arriving close together are both present before we attach.
+    console.log('[DIAG-26] HOST ontrack', track.kind, '— guestUid:', guestUid);
     if (videoReadyTimer) clearTimeout(videoReadyTimer);
-    videoReadyTimer = setTimeout(() => {
-      videoReadyTimer = null;
-      _trySetGuestStream();
-    }, 150);
-
-    // Also re-evaluate if the video track's readyState changes
+    videoReadyTimer = setTimeout(() => { videoReadyTimer = null; _trySetGuestStream(); }, 150);
     if (track.kind === 'video') {
       track.addEventListener('unmute', () => {
         if (videoReadyTimer) clearTimeout(videoReadyTimer);
@@ -3173,245 +3447,196 @@ async function _hostAcceptGuest(guestUid, req, roomId, db) {
     }
   };
 
-  // ── Connection state ──
-  let dcTimer = null;
-  pc.onconnectionstatechange = () => {
-    const state = pc.connectionState;
-    // ── DIAG STEP 24 — HOST CONNECTION STATE ──
-    console.log('[DIAG-24] HOST CONNECTION STATE:', state, '— roomId:', roomId, 'guestUid:', guestUid,
-      'iceConnectionState:', pc.iceConnectionState, 'signalingState:', pc.signalingState);
-    if (state === 'connected') {
-      if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-      if (dcTimer) { clearTimeout(dcTimer); dcTimer = null; }
-    } else if (state === 'disconnected') {
-      if (!dcTimer) {
-        dcTimer = setTimeout(() => {
-          dcTimer = null;
-          if (pc.connectionState !== 'connected' && _guestPeers.has(guestUid)) {
-            console.log('[DIAG-24] HOST disconnected grace period expired — roomId:', roomId, 'guestUid:', guestUid);
-            window.snxBoxManager.setGuestState(guestUid, 'disconnected');
-            _hostCleanupGuest(guestUid, roomId, db);
-          }
-        }, 2000);
-      }
-    } else if (state === 'failed' || state === 'closed') {
-      if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-      if (dcTimer) { clearTimeout(dcTimer); dcTimer = null; }
-      if (_guestPeers.has(guestUid)) {
+  // ── Connection state: drops get a grace period, not instant removal ──
+  function _startGrace(why) {
+    if (!current() || peer.graceTimer) return;
+    console.log('[SNX-GUESTBOX] guest', guestUid, why, '— keeping slot for', _GUEST_RECONNECT_GRACE_MS / 1000, 's');
+    window.snxBoxManager.setGuestState(guestUid, 'reconnecting');
+    _hostSetGuestSlotState(guestUid, 'reconnecting');
+    peer.graceTimer = setTimeout(() => {
+      peer.graceTimer = null;
+      if (current() && peer.pc.connectionState !== 'connected') {
+        console.log('[SNX-GUESTBOX] guest did not come back — releasing slot:', guestUid);
         window.snxBoxManager.setGuestState(guestUid, 'disconnected');
-        _hostCleanupGuest(guestUid, roomId, db);
+        _hostCleanupGuest(guestUid, roomId, db, 'removed');
       }
+    }, _GUEST_RECONNECT_GRACE_MS);
+  }
+  pc.onconnectionstatechange = () => {
+    if (!current()) return;
+    const state = pc.connectionState;
+    console.log('[DIAG-24] HOST CONNECTION STATE:', state, '— guestUid:', guestUid);
+    if (state === 'connected') {
+      if (peer.connectTimer) { clearTimeout(peer.connectTimer); peer.connectTimer = null; }
+      if (peer.graceTimer)   { clearTimeout(peer.graceTimer);   peer.graceTimer = null; }
+      _hostSetGuestSlotState(guestUid, 'live');
+      const box = _boxState.get(guestUid);
+      if (box && box.videoEl.srcObject) _setBxState(guestUid, 'ready');
+    } else if (state === 'disconnected' || state === 'failed') {
+      if (peer.connectTimer) { clearTimeout(peer.connectTimer); peer.connectTimer = null; }
+      _startGrace(state);
+    } else if (state === 'closed') {
+      _startGrace('closed');
     }
   };
 
-  pc.oniceconnectionstatechange = () => {
-    // ── DIAG STEP 22 — HOST ICE CONNECTION STATE ──
-    console.log('[DIAG-22] HOST ICE CONNECTION STATE:', pc.iceConnectionState,
-      '— roomId:', roomId, 'guestUid:', guestUid,
-      'iceGatheringState:', pc.iceGatheringState, 'connectionState:', pc.connectionState);
-    if (pc.iceConnectionState === 'failed') {
-      console.error('[DIAG-22] HOST ICE FAILED — roomId:', roomId, 'guestUid:', guestUid,
-        'This indicates ICE/NAT connectivity failure. If devices are on different networks, TURN is required.');
-      if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-      if (_guestPeers.has(guestUid)) {
-        window.snxBoxManager.setGuestState(guestUid, 'failed');
-        _hostCleanupGuest(guestUid, roomId, db);
-      }
-    }
-  };
-
-  // ── Create offer ──
-  // NOTE: offerToReceiveVideo/offerToReceiveAudio are NOT passed — transceivers
-  //       were already added above with direction:'recvonly'.
+  // ── Offer ──
   let offer;
   try {
     offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+    const sdp = offer.sdp || '';
+    if (!/^m=audio/m.test(sdp) || !/^m=video/m.test(sdp)) throw new Error('offer is missing an audio or video section');
+  } catch (e) {
+    console.error('[DIAG-8] HOST OFFER CREATION FAILED — guestUid:', guestUid, e.name, e.message);
+    if (current()) _hostCleanupGuest(guestUid, roomId, db, 'failed');
+    return;
+  }
+  if (!current()) return;
 
-    // ── DIAG STEP 8 — VERIFY OFFER SDP M-LINES (no full SDP logged) ──
-    const sdpLines  = offer.sdp || '';
-    const hasAudio  = /^m=audio/m.test(sdpLines);
-    const hasVideo  = /^m=video/m.test(sdpLines);
-    console.log('[DIAG-8] HOST GUEST OFFER:');
-    console.log('[DIAG-8] AUDIO M-LINE:', hasAudio ? 'YES' : 'NO');
-    console.log('[DIAG-8] VIDEO M-LINE:', hasVideo ? 'YES' : 'NO');
-    console.log('[DIAG-8] HOST OFFER CREATED — roomId:', roomId, 'guestUid:', guestUid,
-      'type:', offer.type, 'sdp lines:', sdpLines.split('\n').length);
+  // Writing the whole branch also clears any old answer / candidates / rejoin.
+  try {
+    await set(sigRef, { offer: { type: offer.type, sdp: offer.sdp }, at: Date.now() });
+    offerWritten = true;
+    console.log('[DIAG-9] HOST OFFER WRITTEN — guestSignaling/' + roomId + '/' + guestUid);
+  } catch (e) {
+    console.error('[DIAG-9] HOST OFFER WRITE FAILED — guestUid:', guestUid, e.code, e.message);
+    if (current()) _hostCleanupGuest(guestUid, roomId, db, 'failed');
+    return;
+  }
+  for (const cand of pendingHostCands.splice(0)) {
+    try { await set(push(ref(db, 'guestSignaling/' + roomId + '/' + guestUid + '/hostCandidates')), cand); } catch (_) {}
+  }
 
-    if (!hasAudio || !hasVideo) {
-      console.error('[DIAG-8] OFFER M-LINE FAILURE — audio:', hasAudio, 'video:', hasVideo,
-        '— roomId:', roomId, 'guestUid:', guestUid,
-        '— Connection cannot proceed: offer is missing required media section(s).');
-      if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-      try { pc.close(); } catch (_) {}
-      window.snxBoxManager.removeGuest(guestUid);
+  // ── Answer, ICE, media state, leave and rejoin from the guest ──
+  const appliedGuestCandIds = new Set();
+  const pendingGuestCands   = [];
+  peer.sigUnsub = onValue(sigRef, async snap => {
+    if (!current()) return;
+    if (!snap.exists()) {
+      // The guest removed their own branch: they left.
+      if (peer.answered) { console.log('[SNX-GUESTBOX] guest left (branch removed):', guestUid); _hostCleanupGuest(guestUid, roomId, db, null); }
       return;
     }
-  } catch (e) {
-    console.error('[DIAG-8] HOST OFFER CREATION FAILED — roomId:', roomId, 'guestUid:', guestUid, e.name, e.message);
-    if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-    try { pc.close(); } catch (_) {}
-    window.snxBoxManager.removeGuest(guestUid);
-    return;
-  }
+    const d = snap.val() || {};
 
-  // ── Write offer to guestSignaling ──
-  try {
-    await set(sigRef, {
-      offer: { type: offer.type, sdp: offer.sdp },
-    });
-    offerWritten = true;
-    // ── DIAG STEP 9 — HOST OFFER WRITTEN TO guestSignaling ──
-    console.log('[DIAG-9] HOST OFFER WRITTEN — path: guestSignaling/' + roomId + '/' + guestUid);
-  } catch (e) {
-    console.error('[DIAG-9] HOST OFFER WRITE FAILED — roomId:', roomId, 'guestUid:', guestUid,
-      'error:', e.code, e.message);
-    if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
-    try { pc.close(); } catch (_) {}
-    window.snxBoxManager.removeGuest(guestUid);
-    return;
-  }
-
-  // ── Flush any ICE candidates that were generated before offerWritten ──
-  for (const cand of pendingHostCands.splice(0)) {
-    try {
-      await set(push(ref(db, 'guestSignaling/' + roomId + '/' + guestUid + '/hostCandidates')), cand);
-      console.log('[DIAG-18] HOST ICE FLUSHED (pending) — roomId:', roomId, 'guestUid:', guestUid);
-    } catch (e) {
-      console.error('[DIAG-18] HOST ICE FLUSH FAILED — roomId:', roomId, 'guestUid:', guestUid, e.message);
+    if (d.left) {
+      console.log('[SNX-GUESTBOX] guest left the stage:', guestUid);
+      _hostCleanupGuest(guestUid, roomId, db, null);
+      return;
     }
-  }
+    if (d.media && typeof d.media === 'object') _hostSetGuestMedia(guestUid, d.media.mic, d.media.cam);
 
-  // ── Watch for guest answer + ICE ──
-  const appliedGuestCandIds = new Set();
-  const pendingGuestCands   = [];  // queued before remoteDescription ready
+    // Rejoin: the guest lost the connection and asks for a fresh one.
+    if (d.rejoin && d.rejoin !== peer.rejoinSeen && peer.answered) {
+      peer.rejoinSeen = d.rejoin;
+      if (peer.rejoins >= _GUEST_MAX_REJOINS) {
+        console.warn('[SNX-GUESTBOX] too many rejoins — releasing:', guestUid);
+        _hostCleanupGuest(guestUid, roomId, db, 'removed');
+        return;
+      }
+      peer.rejoins++;
+      console.log('[SNX-GUESTBOX] guest rejoin', peer.rejoins, '—', guestUid);
+      if (peer.graceTimer) { clearTimeout(peer.graceTimer); peer.graceTimer = null; }
+      window.snxBoxManager.setGuestState(guestUid, 'reconnecting');
+      _hostStartGuestPeer(guestUid, req, roomId, db);
+      return;
+    }
 
-  const sigUnsub = onValue(sigRef, async snap => {
-    if (!snap.exists()) return;
-    const d = snap.val();
-
-    // Apply answer (once only)
-    if (d.answer && pc.remoteDescription === null) {
-      // ── DIAG STEP 16 — HOST ANSWER RECEIVED ──
-      console.log('[DIAG-16] HOST ANSWER RECEIVED — roomId:', roomId, 'guestUid:', guestUid);
+    if (d.answer && !peer.applyingAnswer && pc.remoteDescription === null && pc.signalingState === 'have-local-offer') {
+      peer.applyingAnswer = true;   // two quick updates must not apply the same answer twice
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(d.answer));
-        // ── DIAG STEP 17 — HOST setRemoteDescription SUCCESS ──
-        console.log('[DIAG-17] HOST setRemoteDescription SUCCESS — roomId:', roomId, 'guestUid:', guestUid,
-          'signalingState:', pc.signalingState);
-        // Flush queued guest ICE
-        for (const { key, cand } of pendingGuestCands.splice(0)) {
-          try {
-            await pc.addIceCandidate(new RTCIceCandidate(cand));
-            appliedGuestCandIds.add(key);
-            console.log('[DIAG-21] HOST ICE CANDIDATE RECEIVED + APPLIED (queued) — key:', key,
-              'roomId:', roomId, 'guestUid:', guestUid);
-          } catch (e) {
-            console.error('[DIAG-21] HOST addIceCandidate (queued) FAILED — key:', key,
-              'roomId:', roomId, 'guestUid:', guestUid, e.message);
-          }
+        peer.answered = true;
+        console.log('[DIAG-17] HOST setRemoteDescription SUCCESS — guestUid:', guestUid);
+        for (const { cand } of pendingGuestCands.splice(0)) {
+          try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (_) {}
         }
       } catch (e) {
-        // ── DIAG STEP 17 — HOST setRemoteDescription FAIL ──
-        console.error('[DIAG-17] HOST setRemoteDescription FAILED — roomId:', roomId, 'guestUid:', guestUid,
-          e.name, e.message);
+        console.error('[DIAG-17] HOST setRemoteDescription FAILED — guestUid:', guestUid, e.name, e.message);
       }
     }
-
-    // Apply guest ICE candidates
     if (d.guestCandidates) {
       for (const [key, cand] of Object.entries(d.guestCandidates)) {
-        if (appliedGuestCandIds.has(key)) continue;
-        if (!pc.remoteDescription) {
-          pendingGuestCands.push({ key, cand });
-          appliedGuestCandIds.add(key);  // prevent double-queuing
-          console.log('[DIAG-21] HOST ICE CANDIDATE RECEIVED — queued (no remoteDesc yet) key:', key,
-            'roomId:', roomId, 'guestUid:', guestUid);
-        } else {
-          try {
-            await pc.addIceCandidate(new RTCIceCandidate(cand));
-            appliedGuestCandIds.add(key);
-            // ── DIAG STEP 21 — HOST ICE CANDIDATE RECEIVED + APPLIED ──
-            console.log('[DIAG-21] HOST ICE CANDIDATE RECEIVED + APPLIED — key:', key,
-              'roomId:', roomId, 'guestUid:', guestUid);
-          } catch (e) {
-            console.error('[DIAG-21] HOST addIceCandidate FAILED — key:', key,
-              'roomId:', roomId, 'guestUid:', guestUid, e.message);
-          }
-        }
+        if (appliedGuestCandIds.has(key)) continue;   // duplicate signaling events are ignored
+        appliedGuestCandIds.add(key);
+        if (!pc.remoteDescription) { pendingGuestCands.push({ key, cand }); continue; }
+        try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (_) {}
       }
     }
+  }, err => {
+    console.warn('[SNX-GUESTBOX] guest signaling listener failed:', guestUid, err && err.message);
   });
+}
 
-  // ── Store peer ──
-  _guestPeers.set(guestUid, { pc, sigUnsub, connectTimer: _connectTimer, name: req.name, avatar: req.avatar });
-
-  const fs = window._snxFirestore;
-
-  // ── Clean up Firestore boxRequest doc once accepted ──
-  const reqId = roomId + '_' + guestUid;
-  if (fs && fs.deleteDoc && fs.doc && fs.db) {
-    setTimeout(async () => {
-      try { await fs.deleteDoc(fs.doc(fs.db, 'boxRequests', reqId)); } catch (_) {}
-    }, 3000);
+// Close one attempt's connection and listeners (the slot and box stay).
+function _hostClosePeerOnly(peer) {
+  if (!peer) return;
+  if (peer.connectTimer) { clearTimeout(peer.connectTimer); peer.connectTimer = null; }
+  if (peer.graceTimer)   { clearTimeout(peer.graceTimer);   peer.graceTimer = null; }
+  if (peer.sigUnsub) { try { peer.sigUnsub(); } catch (_) {} peer.sigUnsub = null; }
+  if (peer.pc) {
+    const pc = peer.pc;
+    try { pc.ontrack = null; pc.onicecandidate = null; pc.onconnectionstatechange = null; pc.oniceconnectionstatechange = null; } catch (_) {}
+    try { pc.close(); } catch (_) {}
   }
 }
 
 /**
- * Clean up one guest's host-side resources.
- * Does NOT affect other guests or the normal Live broadcast.
- */
-/**
- * @param {string}  guestUid
- * @param {string}  roomId
- * @param {object}  db
- * @param {string}  [signal]  – value to write to hostEnded ('removed' | 'ended').
- *                              Pass null to skip writing (when caller already wrote it).
+ * Release a guest completely: connection, slot, the box, and what viewers
+ * receive. Does NOT affect other guests or the normal Live broadcast.
+ * @param {string}  [signal]  – value for the guest's hostEnded flag
+ *                              ('removed' | 'ended' | 'failed'); null = don't write.
  */
 function _hostCleanupGuest(guestUid, roomId, db, signal) {
   const peer = _guestPeers.get(guestUid);
-  if (!peer) return;
+  const slot = _hostSlotOf(guestUid);
+  if (!peer && slot < 0) return;
   _guestPeers.delete(guestUid);
+  _hostClosePeerOnly(peer);
 
-  if (peer.connectTimer) { clearTimeout(peer.connectTimer); }
-  if (peer.sigUnsub) { try { peer.sigUnsub(); } catch (_) {} }
-  if (peer.pc) {
-    try { peer.pc.ontrack = null; } catch (_) {}
-    try { peer.pc.onicecandidate = null; } catch (_) {}
-    try { peer.pc.onconnectionstatechange = null; } catch (_) {}
-    try { peer.pc.oniceconnectionstatechange = null; } catch (_) {}
-    try { peer.pc.close(); } catch (_) {}
+  if (slot >= 0) {
+    _hostSlots[slot] = null;
+    _hostForwardSlot(slot);     // viewers stop receiving this guest
+    _hostWriteSlot(slot);       // slot is free again
   }
 
-  // Signal guest client to leave stage BEFORE removing data so the guest's
-  // hostEnded listener has time to fire.
-  // Default: 'removed' (live continues, only this guest was removed).
-  // Pass null to skip (e.g. when _hostCleanupAllGuests already wrote 'ended').
+  // Box: keep "Connection lost / failed" visible briefly, then remove —
+  // dead boxes no longer pile up and block slots.
+  if (_boxState.has(guestUid)) {
+    const st = _boxState.get(guestUid).state;
+    const delay = (st === 'disconnected' || st === 'failed') ? 2500 : 0;
+    setTimeout(() => {
+      if (_hostSlotOf(guestUid) < 0 && _boxState.has(guestUid)) window.snxBoxManager.removeGuest(guestUid);
+    }, delay);
+  }
+
+  // Tell the guest's app (removed / live ended / failed) before clearing data
   const sig = (signal === undefined) ? 'removed' : signal;
-  if (sig !== null) {
+  if (sig !== null && db && roomId) {
     try { set(ref(db, 'guestSignaling/' + roomId + '/' + guestUid + '/hostEnded'), sig); } catch (_) {}
   }
-
-  // Remove signaling data after brief delay so guest client can read it
   setTimeout(() => {
+    if (!db || !roomId || _hostSlotOf(guestUid) >= 0) return;   // re-accepted meanwhile
     try { remove(ref(db, 'guestSignaling/' + roomId + '/' + guestUid)); } catch (_) {}
     try { remove(ref(db, 'guestRequests/' + roomId + '/' + guestUid)); } catch (_) {}
   }, 3000);
 
-  console.log('[SNX-HOST-GUEST] guest cleaned up — guestUid:', guestUid, 'remaining peers:', _guestPeers.size);
+  console.log('[SNX-HOST-GUEST] guest released — guestUid:', guestUid, 'guests on stage:', _hostSlotCount());
 }
 
 /**
- * Clean up ALL guest peers — called when host ends Live.
+ * Release ALL guests — called when the host ends Live.
  */
 function _hostCleanupAllGuests(roomId, db) {
-  if (!_guestPeers.size) return;
-  console.log('[SNX-HOST-GUEST] cleaning all', _guestPeers.size, 'guest peer(s) on Live end');
-  for (const guestUid of [..._guestPeers.keys()]) {
-    // Pass 'ended' explicitly — entire Live has ended
+  const uids = new Set([..._guestPeers.keys(), ..._hostSlots.filter(Boolean).map(x => x.uid)]);
+  if (uids.size) console.log('[SNX-HOST-GUEST] releasing', uids.size, 'guest(s) on Live end');
+  for (const guestUid of uids) {
     _hostCleanupGuest(guestUid, roomId, db, 'ended');
     window.snxBoxManager.removeGuest(guestUid);
   }
+  for (let i = 0; i < _hostSlots.length; i++) _hostSlots[i] = null;
+  if (db && roomId) { try { remove(ref(db, 'liveRooms/' + roomId + '/guests')); } catch (_) {} }
 }
 
 /* ──────────────────────────────────────────────────────────
@@ -3490,6 +3715,7 @@ async function _guestJoinAsViewer(roomId, db, btn) {
   _guestViewerStream  = guestStream;
   _guestViewerRoomId  = roomId;
   _guestViewerUid     = user.uid;
+  _guestLeaving       = false;
 
   // ── SFU guest media path ──────────────────────────────────────────────────
   // When snxSfu is available, the guest connects to the LiveKit room directly
@@ -3528,15 +3754,7 @@ async function _guestJoinAsViewer(roomId, db, btn) {
 
       // ── Listen for hostEnded signal on guestSignaling ──
       // (host uses this to signal removal or live end)
-      const hostEndedRef = ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/hostEnded');
-      const hostEndedUnsub = onValue(hostEndedRef, snap => {
-        if (!snap.exists() || !snap.val()) return;
-        const signal = snap.val();
-        console.log('[SNX-GUEST/SFU] hostEnded signal:', signal);
-        try { hostEndedUnsub(); } catch (_) {}
-        const liveEnded = (signal === true || signal === 'ended');
-        _guestLeaveStage(liveEnded);
-      });
+      _guestWatchHostEnded(roomId, db, user.uid);
       return;   // SFU path complete — skip P2P handshake below
 
     } catch (sfuErr) {
@@ -3568,230 +3786,187 @@ async function _guestJoinAsViewer(roomId, db, btn) {
 
   // ── P2P guest media path (fallback) ──────────────────────────────────────
   // Wait for host's SDP offer on guestSignaling, exchange ICE, connect.
+  // ── P2P path ──────────────────────────────────────────────────────────────
+  _guestRejoins = 0;
+  const ok = await _guestConnectP2P(roomId, db, user, guestStream, { prevSdp: null, timeoutMs: 15000 });
+  if (!ok) {
+    if (typeof toastNotification === 'function') toastNotification('⚠️ Host did not respond in time. Please try again.');
+    try { guestStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+    _guestViewerStream = null;
+    if (btn) { btn.textContent = '🎙 Request to Join'; btn.disabled = false; btn.dataset.reqPending = ''; }
+    return;
+  }
+
+  // Host signals: 'removed' (taken off stage), 'ended' (Live over), 'failed'
+  _guestWatchHostEnded(roomId, db, user.uid);
+
+  if (typeof toastNotification === 'function') toastNotification('🎙 You are now LIVE!');
+  _openGuestStageView(roomId, db, guestStream);
+}
+
+/* ── [GUESTBOX-001] Guest P2P connection with rejoin ───────────────────────── */
+let _guestRejoins        = 0;
+let _guestHostEndedUnsub = null;
+let _guestLastOfferSdp   = null;
+let _guestLeaving        = false;
+
+function _guestWatchHostEnded(roomId, db, uid) {
+  if (_guestHostEndedUnsub) { try { _guestHostEndedUnsub(); } catch (_) {} }
+  const hostEndedRef = ref(db, 'guestSignaling/' + roomId + '/' + uid + '/hostEnded');
+  _guestHostEndedUnsub = onValue(hostEndedRef, snap => {
+    if (!snap.exists() || !snap.val()) return;
+    const signal = snap.val();
+    try { _guestHostEndedUnsub(); } catch (_) {}
+    _guestHostEndedUnsub = null;
+    if (signal === 'removed' && typeof toastNotification === 'function') toastNotification('👋 The host removed you from the stage.');
+    _guestLeaveStage(signal === true || signal === 'ended');
+  });
+}
+
+// Tell the host (and through it, viewers) whether the mic / camera are on.
+function _guestPublishMedia() {
+  const db = _db(), roomId = _guestViewerRoomId, uid = _guestViewerUid, st = _guestViewerStream;
+  if (!db || !roomId || !uid || !st) return;
+  const a = st.getAudioTracks()[0], v = st.getVideoTracks()[0];
+  update(ref(db, 'guestSignaling/' + roomId + '/' + uid + '/media'), {
+    mic: !!(a && a.enabled && a.readyState === 'live'),
+    cam: !!(v && v.enabled && v.readyState === 'live'),
+  }).catch(() => {});
+}
+
+/**
+ * Wait for the host's offer (a new one, when prevSdp is given), answer it and
+ * exchange ICE. Resolves true once the answer is written, false on timeout
+ * or error. Connection drops start _guestTryRejoin.
+ */
+async function _guestConnectP2P(roomId, db, user, guestStream, opts) {
   const sigRef   = ref(db, 'guestSignaling/' + roomId + '/' + user.uid);
   const offerRef = ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/offer');
 
-  console.log('[SNX-GUEST/P2P] waiting for offer — path: guestSignaling/' + roomId + '/' + user.uid);
-
-  // ── Wait for host offer (max 15 s) ──
-  // onValue fires immediately if the offer is already present, so there is no
-  // miss-window even if the host wrote the offer before we attached this listener.
-  let offerData = null;
-  const offerWait = new Promise((resolve, reject) => {
-    const t = setTimeout(() => {
-      try { unsub(); } catch (_) {}
-      reject(new Error('offer-timeout'));
-    }, 15000);
-    const unsub = onValue(offerRef, snap => {
-      if (!snap.exists()) return;
-      clearTimeout(t);
-      try { unsub(); } catch (_) {}
-      resolve(snap.val());
-    });
-  });
-
+  let offerData;
   try {
-    offerData = await offerWait;
-    // ── DIAG STEP 10 — GUEST OFFER RECEIVED ──
-    console.log('[DIAG-10] GUEST OFFER RECEIVED — roomId:', roomId, 'guestUid:', user.uid,
-      'type:', offerData && offerData.type);
+    offerData = await new Promise((resolve, reject) => {
+      let unsub = null;
+      const t = setTimeout(() => { try { unsub && unsub(); } catch (_) {} reject(new Error('offer-timeout')); }, opts.timeoutMs || 15000);
+      unsub = onValue(offerRef, snap => {
+        if (!snap.exists()) return;
+        const o = snap.val();
+        if (!o || !o.sdp || (opts.prevSdp && o.sdp === opts.prevSdp)) return;   // wait for a NEW offer
+        clearTimeout(t);
+        try { unsub(); } catch (_) {}
+        resolve(o);
+      });
+    });
   } catch (e) {
-    console.error('[DIAG-10] GUEST OFFER WAIT TIMED OUT — roomId:', roomId, 'guestUid:', user.uid,
-      'error:', e.message,
-      'CHECK: Did host write offer to guestSignaling/' + roomId + '/' + user.uid + '/offer ?');
-    if (typeof toastNotification === 'function') toastNotification('⚠️ Host did not respond in time. Please try again.');
-    guestStream.getTracks().forEach(t => t.stop());
-    _guestViewerStream = null;
-    if (btn) { btn.textContent = '🎙 Request to Join'; btn.disabled = false; btn.dataset.reqPending = ''; }
-    return;
+    console.error('[DIAG-10] GUEST OFFER WAIT TIMED OUT — roomId:', roomId, 'guestUid:', user.uid);
+    return false;
   }
+  if (_guestLeaving) return false;
+  _guestLastOfferSdp = offerData.sdp;
 
-  // ── Create peer connection ──
   const pc = new RTCPeerConnection(_buildIceConfig());
   _guestViewerPc = pc;
+  guestStream.getTracks().forEach(t => pc.addTrack(t, guestStream));
 
-  // Add local tracks to send to host
-  guestStream.getTracks().forEach(t => {
-    pc.addTrack(t, guestStream);
-    console.log('[DIAG-12] GUEST TRACKS ADDED — kind:', t.kind, 'roomId:', roomId, 'guestUid:', user.uid);
-  });
-
-  // ── ICE candidate publishing — push-keyed, queued until answer written ──
   const pendingGuestCands = [];
   let answerWritten = false;
-
   pc.onicecandidate = async ({ candidate }) => {
-    if (!candidate) return;
-    // ── DIAG STEP 20 — GUEST ICE CANDIDATE WRITTEN ──
-    console.log('[DIAG-20] GUEST ICE CANDIDATE WRITTEN — roomId:', roomId, 'guestUid:', user.uid,
-      'protocol:', candidate.protocol, 'type:', candidate.type);
-    if (!answerWritten) {
-      pendingGuestCands.push(candidate.toJSON());
-      return;
-    }
-    try {
-      await set(push(ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/guestCandidates')), candidate.toJSON());
-    } catch (e) {
-      console.error('[DIAG-20] GUEST ICE WRITE ERROR — roomId:', roomId, 'guestUid:', user.uid, e.message);
-    }
+    if (!candidate || _guestViewerPc !== pc) return;
+    if (!answerWritten) { pendingGuestCands.push(candidate.toJSON()); return; }
+    try { await set(push(ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/guestCandidates')), candidate.toJSON()); }
+    catch (e) { console.error('[DIAG-20] GUEST ICE WRITE ERROR —', e.message); }
   };
 
-  // ── Connection state monitoring ──
   pc.onconnectionstatechange = () => {
+    if (_guestViewerPc !== pc) return;
     const state = pc.connectionState;
-    // ── DIAG STEP 25 — GUEST CONNECTION STATE ──
-    console.log('[DIAG-25] GUEST CONNECTION STATE:', state, '— roomId:', roomId, 'guestUid:', user.uid,
-      'iceConnectionState:', pc.iceConnectionState, 'signalingState:', pc.signalingState);
+    console.log('[DIAG-25] GUEST CONNECTION STATE:', state, '— roomId:', roomId);
     if (state === 'connected') {
       if (_guestViewerReconnTimer) { clearTimeout(_guestViewerReconnTimer); _guestViewerReconnTimer = null; }
+      _guestRejoins = 0;
+      const you = _boxState.get('_you_');
+      if (you) _setBxState('_you_', 'ready');
+      _guestPublishMedia();
     } else if (state === 'disconnected') {
+      // Give the network a few seconds to recover by itself, then rejoin.
       if (!_guestViewerReconnTimer) {
+        const you = _boxState.get('_you_');
+        if (you) _setBxState('_you_', 'reconnecting');
         _guestViewerReconnTimer = setTimeout(() => {
           _guestViewerReconnTimer = null;
-          if (_guestViewerPc === pc && pc.connectionState !== 'connected') {
-            console.log('[DIAG-25] GUEST disconnected grace expired — roomId:', roomId, 'guestUid:', user.uid);
-            _guestLeaveStage(false);
-          }
-        }, 4000);
+          if (_guestViewerPc === pc && pc.connectionState !== 'connected') _guestTryRejoin(roomId, db, user, guestStream);
+        }, 5000);
       }
-    } else if (state === 'failed' || state === 'closed') {
+    } else if (state === 'failed') {
       if (_guestViewerReconnTimer) { clearTimeout(_guestViewerReconnTimer); _guestViewerReconnTimer = null; }
-      if (_guestViewerPc === pc) {
-        console.log('[DIAG-25] GUEST connection', state, '— roomId:', roomId, 'guestUid:', user.uid);
-        _guestLeaveStage(false);
-      }
+      _guestTryRejoin(roomId, db, user, guestStream);
     }
   };
 
-  pc.oniceconnectionstatechange = () => {
-    // ── DIAG STEP 23 — GUEST ICE CONNECTION STATE ──
-    console.log('[DIAG-23] GUEST ICE CONNECTION STATE:', pc.iceConnectionState,
-      '— roomId:', roomId, 'guestUid:', user.uid,
-      'iceGatheringState:', pc.iceGatheringState, 'connectionState:', pc.connectionState);
-    if (pc.iceConnectionState === 'failed') {
-      console.error('[DIAG-23] GUEST ICE FAILED — roomId:', roomId, 'guestUid:', user.uid,
-        'This indicates ICE/NAT connectivity failure. If devices are on different networks, TURN is required.');
-    }
-  };
-
-  // ── Set remote description (offer) ──
   try {
-    await pc.setRemoteDescription(new RTCSessionDescription(offerData));
-    // ── DIAG STEP 11 — GUEST setRemoteDescription SUCCESS ──
-    console.log('[DIAG-11] GUEST setRemoteDescription SUCCESS — roomId:', roomId, 'guestUid:', user.uid,
-      'signalingState:', pc.signalingState);
+    await pc.setRemoteDescription(new RTCSessionDescription({ type: offerData.type, sdp: offerData.sdp }));
   } catch (e) {
-    // ── DIAG STEP 11 — GUEST setRemoteDescription FAIL ──
-    console.error('[DIAG-11] GUEST setRemoteDescription FAILED — roomId:', roomId, 'guestUid:', user.uid,
-      e.name, e.message);
-    try { pc.close(); } catch (_) {}
-    guestStream.getTracks().forEach(t => t.stop());
-    _guestViewerPc = null;
-    _guestViewerStream = null;
-    if (btn) { btn.textContent = '🎙 Request to Join'; btn.disabled = false; btn.dataset.reqPending = ''; }
-    return;
+    console.error('[DIAG-11] GUEST setRemoteDescription FAILED —', e.name, e.message);
+    _guestClosePc(pc);
+    return false;
   }
 
-  // ── Apply any host ICE candidates already in signaling AND attach live listener
-  //    in one atomic step — this prevents the race where candidates arrive between
-  //    the get() call and the onValue() subscription.
-  // ── DIAG STEP 19 — GUEST ICE CANDIDATE RECEIVED ──
+  // Host ICE (duplicate events ignored)
   const appliedHostCandIds = new Set();
-  const hostCandRef = ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/hostCandidates');
-  let hostCandUnsub;
-  await new Promise(resolve => {
-    hostCandUnsub = onValue(hostCandRef, async snap => {
-      if (!snap.exists()) { resolve(); return; }
-      for (const [key, cand] of Object.entries(snap.val())) {
-        if (appliedHostCandIds.has(key)) continue;
-        appliedHostCandIds.add(key);
-        console.log('[DIAG-19] GUEST ICE CANDIDATE RECEIVED — key:', key,
-          'roomId:', roomId, 'guestUid:', user.uid);
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(cand));
-          console.log('[DIAG-19] GUEST addIceCandidate SUCCESS — key:', key,
-            'roomId:', roomId, 'guestUid:', user.uid);
-        } catch (e) {
-          console.error('[DIAG-19] GUEST addIceCandidate FAILED — key:', key,
-            'roomId:', roomId, 'guestUid:', user.uid, e.message);
-        }
-      }
-      resolve();
-    });
+  if (_guestViewerSigUnsub) { try { _guestViewerSigUnsub(); } catch (_) {} }
+  _guestViewerSigUnsub = onValue(ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/hostCandidates'), async snap => {
+    if (!snap.exists() || _guestViewerPc !== pc) return;
+    for (const [key, cand] of Object.entries(snap.val())) {
+      if (appliedHostCandIds.has(key)) continue;
+      appliedHostCandIds.add(key);
+      try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (_) {}
+    }
   });
-  // Keep _guestViewerSigUnsub pointing to the host-candidate listener so
-  // cleanup unsubscribes it correctly.
-  _guestViewerSigUnsub = hostCandUnsub;
 
-  // ── Create answer ──
-  let answer;
   try {
-    answer = await pc.createAnswer();
+    const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    // ── DIAG STEP 13 — GUEST ANSWER CREATED ──
-    // ── DIAG STEP 14 — GUEST setLocalDescription SUCCESS ──
-    console.log('[DIAG-13] GUEST ANSWER CREATED — roomId:', roomId, 'guestUid:', user.uid,
-      'type:', answer.type);
-    console.log('[DIAG-14] GUEST setLocalDescription SUCCESS — roomId:', roomId, 'guestUid:', user.uid,
-      'signalingState:', pc.signalingState);
-  } catch (e) {
-    console.error('[DIAG-13/14] GUEST createAnswer/setLocalDescription FAILED — roomId:', roomId,
-      'guestUid:', user.uid, e.name, e.message);
-    try { pc.close(); } catch (_) {}
-    guestStream.getTracks().forEach(t => t.stop());
-    _guestViewerPc = null;
-    _guestViewerStream = null;
-    return;
-  }
-
-  // ── Write answer to guestSignaling ──
-  try {
     await update(sigRef, { answer: { type: answer.type, sdp: answer.sdp } });
     answerWritten = true;
-    // ── DIAG STEP 15 — GUEST ANSWER WRITTEN ──
-    console.log('[DIAG-15] GUEST ANSWER WRITTEN — path: guestSignaling/' + roomId + '/' + user.uid);
   } catch (e) {
-    console.error('[DIAG-15] GUEST ANSWER WRITE FAILED — roomId:', roomId, 'guestUid:', user.uid,
-      'error:', e.code, e.message);
-    try { pc.close(); } catch (_) {}
-    guestStream.getTracks().forEach(t => t.stop());
-    _guestViewerPc = null;
-    _guestViewerStream = null;
+    console.error('[DIAG-13/15] GUEST ANSWER FAILED —', e.name, e.message);
+    _guestClosePc(pc);
+    return false;
+  }
+  for (const cand of pendingGuestCands.splice(0)) {
+    try { await set(push(ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/guestCandidates')), cand); } catch (_) {}
+  }
+  _guestPublishMedia();
+  return true;
+}
+
+function _guestClosePc(pc) {
+  if (!pc) return;
+  try { pc.ontrack = null; pc.onicecandidate = null; pc.onconnectionstatechange = null; } catch (_) {}
+  try { pc.close(); } catch (_) {}
+  if (_guestViewerPc === pc) _guestViewerPc = null;
+}
+
+// The connection to the host dropped: ask for a fresh one (keeps the slot).
+async function _guestTryRejoin(roomId, db, user, guestStream) {
+  if (_guestLeaving || !_guestStageActive) return;
+  if (_guestRejoins >= _GUEST_MAX_REJOINS) {
+    if (typeof toastNotification === 'function') toastNotification('📡 Connection to the host was lost.');
+    _guestLeaveStage(false);
     return;
   }
-
-  // ── Flush pending local ICE candidates that accumulated before answer was written ──
-  for (const cand of pendingGuestCands.splice(0)) {
-    try {
-      await set(push(ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/guestCandidates')), cand);
-      console.log('[DIAG-20] GUEST ICE FLUSHED (pending) — roomId:', roomId, 'guestUid:', user.uid);
-    } catch (e) {
-      console.error('[DIAG-20] GUEST ICE FLUSH FAILED — roomId:', roomId, 'guestUid:', user.uid, e.message);
-    }
+  _guestRejoins++;
+  console.log('[SNX-GUESTBOX] rejoining, attempt', _guestRejoins);
+  if (typeof toastNotification === 'function') toastNotification('📡 Reconnecting to the stage…');
+  const you = _boxState.get('_you_');
+  if (you) _setBxState('_you_', 'reconnecting');
+  _guestClosePc(_guestViewerPc);
+  try { await update(ref(db, 'guestSignaling/' + roomId + '/' + user.uid), { rejoin: Date.now() }); } catch (_) {}
+  const ok = await _guestConnectP2P(roomId, db, user, guestStream, { prevSdp: _guestLastOfferSdp, timeoutMs: 20000 });
+  if (!ok && !_guestLeaving && _guestStageActive) {
+    if (typeof toastNotification === 'function') toastNotification('📡 Could not reconnect to the stage.');
+    _guestLeaveStage(false);
   }
-
-  // ── Listen for hostEnded signal ──
-  // Value: 'ended' = host ended entire live; 'removed' = host removed this guest; true = legacy
-  const hostEndedRef = ref(db, 'guestSignaling/' + roomId + '/' + user.uid + '/hostEnded');
-  const hostEndedUnsub = onValue(hostEndedRef, snap => {
-    if (!snap.exists() || !snap.val()) return;
-    const signal = snap.val();
-    console.log('[SNX-GUEST] host ended signal received:', signal, '— roomId:', roomId, 'guestUid:', user.uid);
-    try { hostEndedUnsub(); } catch (_) {}
-    // 'removed' = host removed just this guest (live continues); they return to viewer
-    // 'ended' or true = host ended the entire live
-    const liveEnded = (signal === true || signal === 'ended');
-    _guestLeaveStage(liveEnded);
-  });
-
-  // ── Open the guest participant stage ──
-  // The guest's viewPc (liveSignaling connection) already carries the host's
-  // broadcast stream.  We wire up the GUEST-SIDE stage so the guest sees:
-  //   [ HOST box — remote stream from _S.viewPc ]
-  //   [ YOU  box — local camera, muted           ]
-  console.log('[SNX-GUEST] signaling complete — opening guest stage — roomId:', roomId, 'guestUid:', user.uid);
-  if (typeof toastNotification === 'function') toastNotification('🎙 You are now LIVE!');
-  _openGuestStageView(roomId, db, guestStream);
 }
 
 /**
@@ -3835,7 +4010,11 @@ function _openGuestStageView(roomId, db, localStream) {
   stage.classList.add('is-guest-stage');
 
   // ── Build or reuse the box grid ──
+  // Remove any boxes already on screen (e.g. viewer box mode) — clearing
+  // the map alone left their elements behind.
+  _boxState.forEach(b => { if (b.el && b.el.parentNode) b.el.parentNode.removeChild(b.el); });
   _boxState.clear();
+  _vg.boxMode = false;
   _ensureBoxGrid();
 
   // ── HOST box ──
@@ -3855,11 +4034,8 @@ function _openGuestStageView(roomId, db, localStream) {
     const vpc = _S.viewPc;
     if (!vpc) return;
     // Build a fresh MediaStream from all current receiver tracks
-    const hostStream = new MediaStream(
-      vpc.getReceivers()
-         .map(r => r.track)
-         .filter(t => t && t.readyState !== 'ended')
-    );
+    // GUESTBOX-001: host tracks only — guest slot tracks get their own boxes
+    const hostStream = new MediaStream(_vgHostTracks(vpc));
     if (hostStream.getTracks().length > 0) {
       _guestStageHostStream = hostStream;
       hostBox.videoEl.srcObject = hostStream;
@@ -3904,6 +4080,8 @@ function _openGuestStageView(roomId, db, localStream) {
   // ── Active speaker detection ──
   _startGuestSpeakerDetection();
 
+  _vgRender();   // GUESTBOX-001: show the other guests on stage too
+
   console.log('[SNX-GUEST-STAGE] Stage opened — roomId:', roomId);
 }
 
@@ -3928,7 +4106,7 @@ function _buildGuestBox(uid, name, role) {
   label.className = 'snx-box-label';
   if (role === 'host')    label.textContent = '★ HOST';
   else if (role === 'you') label.textContent = 'YOU';
-  else label.textContent = _esc(name || 'Guest');
+  else label.textContent = name || 'Guest';
   el.appendChild(label);
 
   // Connecting overlay
@@ -3947,6 +4125,18 @@ function _buildGuestBox(uid, name, role) {
     '<span class="snx-box-cam-off-icon">📷</span>' +
     '<span class="snx-box-cam-off-name">' + (role === 'you' ? 'YOU' : 'Camera off') + '</span>';
   el.appendChild(camOffEl);
+
+  const micOffEl = document.createElement('div');
+  micOffEl.className = 'snx-box-mic-off';
+  micOffEl.setAttribute('aria-label', 'Microphone muted');
+  micOffEl.textContent = '🔇';
+  el.appendChild(micOffEl);
+
+  // Disconnected / reconnecting overlay (GUESTBOX-001)
+  const discEl = document.createElement('div');
+  discEl.className = 'snx-box-disconnected';
+  discEl.innerHTML = '<span class="snx-box-disconnected-icon">📡</span><span class="snx-box-disconnected-text">Connection lost…</span>';
+  el.appendChild(discEl);
 
   return { uid, name, role, state: 'connecting', el, videoEl };
 }
@@ -3987,6 +4177,8 @@ function _attachGuestControls(roomId, db, localStream) {
     if (_sfuAvailable() && window.snxSfu.isConnected) window.snxSfu.setMicMuted(!micOn);
     micBtn.textContent = micOn ? '🎤' : '🔇';
     micBtn.classList.toggle('off', !micOn);
+    _setBoxMedia('_you_', micOn, camOn);
+    _guestPublishMedia();   // GUESTBOX-001: host + viewers see the mute badge
   });
 
   // Cam button
@@ -4010,6 +4202,8 @@ function _attachGuestControls(roomId, db, localStream) {
       const co = youBox.el.querySelector('.snx-box-cam-off');
       if (co) co.classList.toggle('show', !camOn);
     }
+    _setBoxMedia('_you_', micOn, camOn);
+    _guestPublishMedia();   // GUESTBOX-001: host + viewers see the camera-off placeholder
   });
 
   // Leave button
@@ -4078,6 +4272,13 @@ function _stopGuestSpeakerDetection() {
  * @param {boolean} hostEnded  – true when the host ended Live (vs guest tapping Leave)
  */
 function _guestLeaveStage(hostEnded) {
+  // GUESTBOX-001: tell the host right away when the guest leaves on their
+  // own, so the slot is freed now (not after a connection timeout).
+  if (!_guestLeaving && !hostEnded && _guestViewerRoomId && _guestViewerUid) {
+    const db0 = _db();
+    if (db0) update(ref(db0, 'guestSignaling/' + _guestViewerRoomId + '/' + _guestViewerUid), { left: true }).catch(() => {});
+  }
+  _guestLeaving = true;
   if (!_guestStageActive) {
     _guestViewerCleanup();
     return;
@@ -4151,6 +4352,8 @@ function _guestLeaveStage(hostEnded) {
  * Does NOT affect normal viewer playback or other features.
  */
 function _guestViewerCleanup() {
+  _guestLeaving = true;
+  if (_guestHostEndedUnsub) { try { _guestHostEndedUnsub(); } catch (_) {} _guestHostEndedUnsub = null; }
   if (_guestViewerReconnTimer) {
     clearTimeout(_guestViewerReconnTimer);
     _guestViewerReconnTimer = null;

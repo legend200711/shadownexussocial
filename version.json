@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-LIVE-FIX-001",
-  "swVersion": "v117",
+  "buildId": "SNS-2026-GUESTBOX-001",
+  "swVersion": "v118",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-LIVE-FIX-001: Only a stream's host can approve guests; viewer connection details and viewer lists can only be changed by their owner or the host; unused open live paths closed; the app loads only live streams instead of every past stream; streams that ended over a day ago are cleaned up."
+  "note": "SNS-2026-GUESTBOX-001: Guest boxes: up to four guests the host accepted appear for everyone watching, with mute and camera-off badges; a fifth request is told the boxes are full; guests who drop reconnect, and boxes free up when a guest leaves, is removed or disconnects; the media server only lets the host and accepted guests publish."
 }

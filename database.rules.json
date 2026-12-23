@@ -23,6 +23,15 @@
         ".write": "auth != null && ((!data.exists() && newData.child('hostId').val() == auth.uid) || data.child('hostId').val() == auth.uid || (!newData.exists() && auth.token.email == 'christijerina46@gmail.com'))",
         // Viewers may raise the like counter of a room that exists — by a
         // sensible step, never down, never reset.
+        // GUESTBOX-001: the guests on stage, written only by the host (the
+        // room-level rule above). Only slots 0-3 exist, so there can never be
+        // more than four guests; the worker reads this list before it lets
+        // anyone publish on the media server.
+        "guests": {
+          "$slot": {
+            ".validate": "$slot.matches(/^[0-3]$/) && newData.hasChildren(['uid']) && newData.child('uid').isString() && newData.child('uid').val().length <= 128"
+          }
+        },
         "likeCount": {
           ".write": "auth != null && data.parent().exists()",
           ".validate": "newData.isNumber() && newData.val() >= 0 && (!data.exists() || (newData.val() >= data.val() && newData.val() <= data.val() + 1000))"
