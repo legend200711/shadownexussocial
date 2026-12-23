@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-ADMIN-DEL-002">
+<meta name="snx-commit" content="SNS-2026-PRIVACY-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -12046,7 +12046,7 @@ body.arcade-fs-ios body::after { display:none !important; }
 <script type="module">
   import { initializeApp, getApps, getApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
   import { getAuth, setPersistence, browserLocalPersistence, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, reauthenticateWithCredential, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-auth.js";
-  import { getFirestore, doc, setDoc, getDoc, getDocFromCache, getDocFromServer, updateDoc, deleteDoc, collection, collectionGroup, addDoc, query, orderBy, limit, startAfter, onSnapshot, arrayUnion, arrayRemove, runTransaction, where, getDocs, writeBatch, increment, serverTimestamp, enableNetwork, disableNetwork } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
+  import { getFirestore, doc, setDoc, getDoc, getDocFromCache, getDocFromServer, updateDoc, deleteDoc, collection, collectionGroup, addDoc, query, orderBy, limit, startAfter, onSnapshot, arrayUnion, arrayRemove, runTransaction, where, getDocs, writeBatch, increment, serverTimestamp, enableNetwork, disableNetwork, deleteField } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
   import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-messaging.js";
   import { getDatabase as _getRtdb, ref as _rtdbRef, set as _rtdbSet, remove as _rtdbRemove, get as _rtdbGet, onDisconnect as _rtdbOnDisconnect, serverTimestamp as _rtdbServerTimestamp, onValue as _rtdbOnValue, off as _rtdbOff } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-database.js";
   import { getStorage, ref as _storageRef, uploadBytesResumable, getDownloadURL, deleteObject } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-storage.js";
@@ -12254,15 +12254,19 @@ body.arcade-fs-ios body::after { display:none !important; }
 
     // ── Step 5: Persist token to Firestore ──
     if (currentUser) {
-      try {
-        await updateDoc(doc(db, 'users', currentUser.uid), {
-          fcmTokens: arrayUnion(fcmToken),
-          // Stamp the last token registration time for staleness audits
-          fcmTokenUpdatedAt: Date.now(),
-        });
-        console.log('[FCM] Token saved to Firestore for uid:', currentUser.uid);
-      } catch (saveErr) {
-        console.error('[FCM] Failed to save token to Firestore:', saveErr.message);
+      // PRIVACY-001: tokens go to the owner-only users/{uid}/private/account.
+      // Until the new Firestore rules are deployed that write is refused, so
+      // fall back to the old public field (unchanged behaviour).
+      const _tokFields = { fcmTokens: arrayUnion(fcmToken), fcmTokenUpdatedAt: Date.now() };
+      if (await _snxSavePrivate(currentUser.uid, _tokFields)) {
+        console.log('[FCM] Token saved (private) for uid:', currentUser.uid);
+      } else {
+        try {
+          await updateDoc(doc(db, 'users', currentUser.uid), _tokFields);
+          console.log('[FCM] Token saved to Firestore for uid:', currentUser.uid);
+        } catch (saveErr) {
+          console.error('[FCM] Failed to save token to Firestore:', saveErr.message);
+        }
       }
     }
 
@@ -12301,6 +12305,126 @@ body.arcade-fs-ios body::after { display:none !important; }
       });
     }
   }
+
+  // Show queued in-app alerts (sound + OS notification + toast). Shared by
+  // the private queue (PRIVACY-001) and the legacy public queue.
+  async function _snxShowQueuedAlerts(_queue, _seenPushIds) {
+              _queue.forEach(n => _seenPushIds.add(n.id));
+
+              // Resolve absolute icon paths once (SW context needs full path, not relative)
+              const _snxBase   = '/';
+              const _iconPath  = _snxBase + 'icon-192.png';
+              const _badgePath = _snxBase + 'favicon-32x32.png';
+
+              for (const n of _queue) {
+                  // Play subtle in-app notification sound
+                  try {
+                      const _ctx = new (window.AudioContext || window.webkitAudioContext)();
+                      const _osc = _ctx.createOscillator();
+                      const _gain = _ctx.createGain();
+                      _osc.connect(_gain); _gain.connect(_ctx.destination);
+                      _osc.frequency.setValueAtTime(880, _ctx.currentTime);
+                      _osc.frequency.exponentialRampToValueAtTime(440, _ctx.currentTime + 0.15);
+                      _gain.gain.setValueAtTime(0.18, _ctx.currentTime);
+                      _gain.gain.exponentialRampToValueAtTime(0.001, _ctx.currentTime + 0.22);
+                      _osc.start(_ctx.currentTime); _osc.stop(_ctx.currentTime + 0.22);
+                  } catch(_) {}
+
+                  // OS notification (SW-backed or direct Web Notification fallback)
+                  if ('Notification' in window && Notification.permission === 'granted') {
+                      try {
+                          const _reg = await navigator.serviceWorker.ready;
+                          await _reg.showNotification(n.title || '🔔 Shadow Nexus Social', {
+                              body:     n.body || 'You have a new notification',
+                              icon:     _iconPath,
+                              badge:    _badgePath,
+                              tag:      `snx-${n.id}`,
+                              renotify: true,
+                              vibrate:  n.type === 'message' ? [120, 60, 120, 60, 120]
+                                      : n.type === 'live'    ? [100, 50, 100, 50, 100]
+                                      : [200, 100, 200],
+                              requireInteraction: n.type === 'live' || n.type === 'message',
+                              data:     { url: n.url || _snxBase, type: n.type || '', fromUid: n.fromUid || '', roomId: n.roomId || '' }
+                          });
+                      } catch(notifErr) {
+                          console.warn('[SNX Push] showNotification failed:', notifErr.message);
+                          try { new Notification(n.title || '🔔 Shadow Nexus Social', { body: n.body || '', icon: _iconPath }); } catch(_) {}
+                      }
+                  }
+                  // In-app toast: for messages, open the Profile Message modal immediately
+                  if (n.type === 'message' && n.fromUid) {
+                      // Mobile vibration pattern for new messages
+                      try { if (navigator.vibrate) navigator.vibrate([120, 60, 120]); } catch(_) {}
+                      toastNotification('💬 ' + (n.body || n.title || 'New message'));
+                      // Make toast tappable — clicking it opens the conversation
+                      const _t = document.getElementById('notification-toast');
+                      if (_t) {
+                          _t.style.cursor = 'pointer';
+                          const _handler = () => {
+                              _t.removeEventListener('click', _handler);
+                              _t.style.cursor = '';
+                              if (typeof window.ipcOpen === 'function') window.ipcOpen(n.fromUid);
+                          };
+                          _t.addEventListener('click', _handler);
+                          // Remove the handler when the toast hides
+                          setTimeout(() => { _t.removeEventListener('click', _handler); _t.style.cursor = ''; }, 3500);
+                      }
+                  } else {
+                      toastNotification('🔔 ' + (n.body || n.title || 'New notification'));
+                  }
+              }
+
+  }
+
+  /* ── [PRIVACY-001] Private profile data ───────────────────────────────────
+     users/{uid} is readable by anyone (profiles, search), so private data lives
+     in owner-only docs:
+       users/{uid}/private/account — email, push tokens, old notifications
+       users/{uid}/private/queue   — in-app alert queue (others may only add)
+  ─────────────────────────────────────────────────────────────────────────── */
+  const SNX_PRIVATE_FIELDS = ['email', 'fcmTokens', 'fcmTokenUpdatedAt', 'pushQueue', 'notifications'];
+  function _snxPrivRef(uid, which) { return doc(db, 'users', uid, 'private', which); }
+  async function _snxSavePrivate(uid, data) {
+      try { await setDoc(_snxPrivRef(uid, 'account'), data, { merge: true }); return true; }
+      catch (e) { return false; }
+  }
+  // Move private fields out of a public profile. Copies first; only strips the
+  // public copy once the private copy is saved (so nothing is ever lost, and
+  // nothing changes before the new rules are deployed).
+  async function _snxMovePrivateFields(uid, data) {
+      if (!uid || !data || !SNX_PRIVATE_FIELDS.some(f => f in data)) return 'clean';
+      const priv = {};
+      if (typeof data.email === 'string' && data.email) priv.email = data.email.toLowerCase();
+      if (Array.isArray(data.fcmTokens) && data.fcmTokens.length) priv.fcmTokens = arrayUnion(...data.fcmTokens);
+      if (data.fcmTokenUpdatedAt) priv.fcmTokenUpdatedAt = data.fcmTokenUpdatedAt;
+      if (Array.isArray(data.notifications) && data.notifications.length) priv.legacyNotifications = data.notifications;
+      // Probe/copy: even with nothing to copy, a refused write means the rules
+      // aren't deployed yet — leave everything as it is.
+      if (!(await _snxSavePrivate(uid, Object.keys(priv).length ? priv : { movedAt: Date.now() }))) return 'not-ready';
+      const strip = {};
+      SNX_PRIVATE_FIELDS.forEach(f => { if (f in data) strip[f] = deleteField(); });
+      try { await updateDoc(doc(db, 'users', uid), strip); return 'moved'; }
+      catch (e) { console.warn('[PRIVACY] strip failed', uid, e && e.message); return 'error'; }
+  }
+  // Founder: move every member's private fields once the rules allow it.
+  // Runs at most every 12 h per device; members who sign in also move their own.
+  window.snxPrivacyMigrateAll = async function(force) {
+      if (window._snxRole !== 'founder' || !currentUser) return null;
+      const _k = 'snxPrivacyMigrateAt';
+      try { if (!force && Date.now() - (+localStorage.getItem(_k) || 0) < 12 * 3600 * 1000) return null; } catch (_) {}
+      const res = { moved: 0, clean: 0, notReady: 0, error: 0 };
+      try {
+          const snap = await getDocs(query(collection(db, 'users'), limit(1000)));
+          for (const d of snap.docs) {
+              const r = await _snxMovePrivateFields(d.id, d.data());
+              if (r === 'moved') res.moved++; else if (r === 'clean') res.clean++;
+              else if (r === 'not-ready') { res.notReady++; break; } else res.error++;
+          }
+          if (!res.notReady) { try { localStorage.setItem(_k, String(Date.now())); } catch (_) {} }
+          console.log('[PRIVACY] migration', res);
+      } catch (e) { console.warn('[PRIVACY] migration failed:', e && e.message); }
+      return res;
+  };
 
   /* ── [SNS-PUSH] Real device push via the worker (BUILD SNS-2026-PUSH-001) ──
      snxPushSend(targetUid, notifId) asks the worker to push the notification
@@ -12392,32 +12516,28 @@ body.arcade-fs-ios body::after { display:none !important; }
         return;
       }
 
-      // ── Prune stale FCM tokens older than 30 days ──
-      // Tokens that haven't been refreshed in 30+ days are likely from uninstalled
-      // browsers/devices and will cause silent failures in FCM delivery.
-      const _tokenUpdatedAt = uData.fcmTokenUpdatedAt || 0;
-      const _tokenAgeDays   = (Date.now() - _tokenUpdatedAt) / (1000 * 60 * 60 * 24);
-      if (_tokenAgeDays > 30 && Array.isArray(uData.fcmTokens) && uData.fcmTokens.length > 0) {
-        console.log('[SNX Push] Pruning stale FCM tokens for uid:', targetUid, '(age:', Math.round(_tokenAgeDays), 'days)');
-        try {
-          await updateDoc(doc(db, 'users', targetUid), { fcmTokens: [] });
-        } catch (_pruneErr) { /* non-fatal */ }
-      }
+      // (Stale-token pruning of other members' docs removed — PRIVACY-001.
+      //  Tokens are private now; the worker drops dead tokens when it sends.)
 
-      // Write to the target user's pushQueue — their device picks it up via onSnapshot
-      await updateDoc(doc(db, 'users', targetUid), {
-          pushQueue: arrayUnion({
-              id:      `${type}-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
-              title,
-              body,
-              type,
-              fromUid: fromUid || '',
-              roomId:  roomId  || '',
-              url:     url || '/',
-              sentAt:  Date.now(),
-              read:    false
-          })
-      });
+      // Add to the target's private alert queue — their open app picks it up.
+      // Others can only append to it, never read it (PRIVACY-001). Before the
+      // new rules are deployed that write is refused → old public queue.
+      const _entry = {
+          id:      `${type}-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,
+          title,
+          body,
+          type,
+          fromUid: fromUid || '',
+          roomId:  roomId  || '',
+          url:     url || '/',
+          sentAt:  Date.now(),
+          read:    false
+      };
+      try {
+          await setDoc(_snxPrivRef(targetUid, 'queue'), { pushQueue: arrayUnion(_entry) }, { merge: true });
+      } catch (_privErr) {
+          await updateDoc(doc(db, 'users', targetUid), { pushQueue: arrayUnion(_entry) });
+      }
     } catch(e) {
       console.error('[SNX Push] sendPushToUser failed for', targetUid, ':', e.message);
     }
@@ -12469,8 +12589,9 @@ body.arcade-fs-ios body::after { display:none !important; }
           const credential = await createUserWithEmailAndPassword(auth, email, pass);
           const handle = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g, '').toLowerCase();
           const isFounder = email.toLowerCase() === FOUNDER_EMAIL.toLowerCase();
+          // PRIVACY-001: email is private — kept in users/{uid}/private/account
+          _snxSavePrivate(credential.user.uid, { email: email.toLowerCase() }).catch(() => {});
           await setDoc(doc(db, "users", credential.user.uid), {
-              email:       email.toLowerCase(),
               username:    handle,
               displayName: isFounder ? 'Christi Jerina' : handle,
               bio:         "",
@@ -12490,7 +12611,6 @@ body.arcade-fs-ios body::after { display:none !important; }
               family:              [],
               friendRequestsSent:      [],
               friendRequestsReceived:  [],
-              notifications:           [],
               joinedAt:    Date.now(),
               privacySettings: {
                   seeProfile:   "everyone",
@@ -13178,7 +13298,8 @@ body.arcade-fs-ios body::after { display:none !important; }
           }
 
           // Save email to Firestore — fire-and-forget
-          if (user.email) updateDoc(doc(db, "users", user.uid), { email: user.email.toLowerCase() }).catch(() => {});
+          // PRIVACY-001: private copy only (users/{uid} is public)
+          if (user.email) _snxSavePrivate(user.uid, { email: user.email.toLowerCase() }).catch(() => {});
 
           // Best-effort: keep Founder doc in sync — fire-and-forget (never blocks startup).
           // Uses setDoc with merge:true so it succeeds even if the users/{uid} doc is
@@ -13229,6 +13350,29 @@ body.arcade-fs-ios body::after { display:none !important; }
                   (_initSnap.data().pushQueue || []).forEach(n => { if (n.id) _seenPushIds.add(n.id); });
               }
           }).catch(() => {});
+
+          // ── Private alert queue (PRIVACY-001) ──
+          // Entries older than 5 min on first load are stale (already in the
+          // notification center) — cleared without popping up.
+          if (window._snxPrivQueueUnsub) { try { window._snxPrivQueueUnsub(); } catch (_) {} }
+          {
+              let _pqFirst = true;
+              window._snxPrivQueueUnsub = onSnapshot(_snxPrivRef(user.uid, 'queue'), async (qs) => {
+                  const all = (qs.exists() && Array.isArray(qs.data().pushQueue)) ? qs.data().pushQueue : [];
+                  if (_pqFirst) {
+                      _pqFirst = false;
+                      all.forEach(n => { if (n && n.id && Date.now() - (n.sentAt || 0) > 5 * 60 * 1000) _seenPushIds.add(n.id); });
+                  }
+                  const fresh = all.filter(n => n && n.id && !_seenPushIds.has(n.id));
+                  if (fresh.length) await _snxShowQueuedAlerts(fresh, _seenPushIds);
+                  // Remove only what was handled (arrayRemove), so an alert another
+                  // member adds at the same moment is never lost.
+                  const done = all.filter(n => n && n.id && _seenPushIds.has(n.id));
+                  if (done.length) {
+                      try { await updateDoc(_snxPrivRef(user.uid, 'queue'), { pushQueue: arrayRemove(...done) }); } catch (_) {}
+                  }
+              }, () => {});
+          }
 
           let _profileFirstSnap = true;
           userDataUnsubscribe = onSnapshot(doc(db, "users", user.uid), async (docSnap) => {
@@ -13281,76 +13425,19 @@ body.arcade-fs-ios body::after { display:none !important; }
               }
 
               // ── Push queue → OS notifications ──
-              const _queue = (userData.pushQueue || []).filter(n => n.id && !_seenPushIds.has(n.id));
-              if (!_queue.length) return;
-              _queue.forEach(n => _seenPushIds.add(n.id));
-
-              // Resolve absolute icon paths once (SW context needs full path, not relative)
-              const _snxBase   = '/';
-              const _iconPath  = _snxBase + 'icon-192.png';
-              const _badgePath = _snxBase + 'favicon-32x32.png';
-
-              for (const n of _queue) {
-                  // Play subtle in-app notification sound
-                  try {
-                      const _ctx = new (window.AudioContext || window.webkitAudioContext)();
-                      const _osc = _ctx.createOscillator();
-                      const _gain = _ctx.createGain();
-                      _osc.connect(_gain); _gain.connect(_ctx.destination);
-                      _osc.frequency.setValueAtTime(880, _ctx.currentTime);
-                      _osc.frequency.exponentialRampToValueAtTime(440, _ctx.currentTime + 0.15);
-                      _gain.gain.setValueAtTime(0.18, _ctx.currentTime);
-                      _gain.gain.exponentialRampToValueAtTime(0.001, _ctx.currentTime + 0.22);
-                      _osc.start(_ctx.currentTime); _osc.stop(_ctx.currentTime + 0.22);
-                  } catch(_) {}
-
-                  // OS notification (SW-backed or direct Web Notification fallback)
-                  if ('Notification' in window && Notification.permission === 'granted') {
-                      try {
-                          const _reg = await navigator.serviceWorker.ready;
-                          await _reg.showNotification(n.title || '🔔 Shadow Nexus Social', {
-                              body:     n.body || 'You have a new notification',
-                              icon:     _iconPath,
-                              badge:    _badgePath,
-                              tag:      `snx-${n.id}`,
-                              renotify: true,
-                              vibrate:  n.type === 'message' ? [120, 60, 120, 60, 120]
-                                      : n.type === 'live'    ? [100, 50, 100, 50, 100]
-                                      : [200, 100, 200],
-                              requireInteraction: n.type === 'live' || n.type === 'message',
-                              data:     { url: n.url || _snxBase, type: n.type || '', fromUid: n.fromUid || '', roomId: n.roomId || '' }
-                          });
-                      } catch(notifErr) {
-                          console.warn('[SNX Push] showNotification failed:', notifErr.message);
-                          try { new Notification(n.title || '🔔 Shadow Nexus Social', { body: n.body || '', icon: _iconPath }); } catch(_) {}
-                      }
-                  }
-                  // In-app toast: for messages, open the Profile Message modal immediately
-                  if (n.type === 'message' && n.fromUid) {
-                      // Mobile vibration pattern for new messages
-                      try { if (navigator.vibrate) navigator.vibrate([120, 60, 120]); } catch(_) {}
-                      toastNotification('💬 ' + (n.body || n.title || 'New message'));
-                      // Make toast tappable — clicking it opens the conversation
-                      const _t = document.getElementById('notification-toast');
-                      if (_t) {
-                          _t.style.cursor = 'pointer';
-                          const _handler = () => {
-                              _t.removeEventListener('click', _handler);
-                              _t.style.cursor = '';
-                              if (typeof window.ipcOpen === 'function') window.ipcOpen(n.fromUid);
-                          };
-                          _t.addEventListener('click', _handler);
-                          // Remove the handler when the toast hides
-                          setTimeout(() => { _t.removeEventListener('click', _handler); _t.style.cursor = ''; }, 3500);
-                      }
-                  } else {
-                      toastNotification('🔔 ' + (n.body || n.title || 'New notification'));
-                  }
+              // Legacy public queue (left from before PRIVACY-001, or written by
+              // old app versions). Processed, then removed from the public doc.
+              // PRIVACY-001: own private-data move, once per session.
+              if (!window._snxPrivMoveTried && SNX_PRIVATE_FIELDS.some(f => f in userData)) {
+                  window._snxPrivMoveTried = true;
+                  _snxMovePrivateFields(user.uid, userData).catch(() => {});
               }
-
-              // Clear processed entries from Firestore
-              const _remaining = (userData.pushQueue || []).filter(n => !_queue.some(q => q.id === n.id));
-              try { await updateDoc(doc(db, 'users', user.uid), { pushQueue: _remaining }); } catch(_) {}
+              const _pubQ = userData.pushQueue || [];
+              const _queue = _pubQ.filter(n => n.id && !_seenPushIds.has(n.id));
+              if (!_queue.length) return;
+              await _snxShowQueuedAlerts(_queue, _seenPushIds);
+              const _remaining = _pubQ.filter(n => !_queue.some(q => q.id === n.id));
+              try { await updateDoc(doc(db, 'users', user.uid), { pushQueue: _remaining.length ? _remaining : deleteField() }); } catch(_) {}
           }, (_profileSnapErr) => {
               // ── First-snapshot error path ──
               // Resolve readiness so startup is never permanently stuck.
@@ -13444,6 +13531,9 @@ body.arcade-fs-ios body::after { display:none !important; }
           // Check if user has earned the OG badge — deferred 5s so it doesn't compete
           // with the initial feed load (does a Firestore read + collection query)
           setTimeout(() => checkOGBadgeEligibility(user.uid), 5000);
+          // PRIVACY-001: the Founder's app moves every member's private fields out
+          // of their public profile (once the new rules are deployed; ≤ every 12 h).
+          setTimeout(() => { if (typeof window.snxPrivacyMigrateAll === 'function') window.snxPrivacyMigrateAll(); }, 20000);
           // ── Stage 2B: Feed is now stable — trigger speculative prefetch ──
           // This fires AFTER all critical Feed init is complete, so prefetch
           // cannot compete with startup resources.  SNXFeatureLoader uses
@@ -13499,6 +13589,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           if (feedUnsubscribe)     { feedUnsubscribe();     feedUnsubscribe     = null; }
           if (presenceUnsubscribe) { presenceUnsubscribe(); presenceUnsubscribe = null; }
           if (userDataUnsubscribe) { userDataUnsubscribe(); userDataUnsubscribe = null; }
+          if (window._snxPrivQueueUnsub) { try { window._snxPrivQueueUnsub(); } catch (_) {} window._snxPrivQueueUnsub = null; }
           // [SNS-NOTIFY] Tear down notification listener — clear badges + list
           if (_notifUnsubscribe) {
               _notifUnsubscribe(); _notifUnsubscribe = null;
@@ -31499,7 +31590,7 @@ window.switchAdminTab = function(tab) {
 <script src="profile-theme.js?v=SNS-2026-ALBUM-PRIVACY-001"></script>
 
 <!-- ── Shadow Nexus Platform Upgrade (Status, Announcements, Search, Security, Maintenance, Audit) ── -->
-<script src="shadow-nexus-upgrade.js?v=SNS-2026-FOUNDER-CLEANUP-001"></script>
+<script src="shadow-nexus-upgrade.js?v=SNS-2026-PRIVACY-001"></script>
 
 
 <!-- ████████████████████████████████████████████████████████████
@@ -31944,8 +32035,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-ADMIN-DEL-002';
-  var SW_VER   = 'v115';
+  var BUILD_ID = 'SNS-2026-PRIVACY-001';
+  var SW_VER   = 'v116';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32223,10 +32314,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-ADMIN-DEL-002' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-PRIVACY-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v115' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v116' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32341,8 +32432,8 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-ADMIN-DEL-002';
-  var _SNX_SW_VER   = 'v115';
+  var _SNX_BUILD    = 'SNS-2026-PRIVACY-001';
+  var _SNX_SW_VER   = 'v116';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
 

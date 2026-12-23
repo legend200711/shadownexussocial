@@ -36,13 +36,17 @@
       // Public read — guests and authenticated users can discover live rooms
       ".read": true,
       "$roomId": {
-        // Host can write any field in their own room.
-        // Any authenticated viewer can increment viewerCount and likeCount.
-        // The cross-reference write rule is replaced by a simpler OR so it
-        // never times out: the host wrote hostId, so only they satisfy the
-        // first branch; the second branch permits any auth'd user to update
-        // non-security-sensitive metadata (viewer/like counts).
-        ".write": "auth != null"
+        // PRIVACY-001: only the room's host may create, change or end it.
+        // (Previously ANY signed-in member could overwrite or delete any room.)
+        // A new room must name its creator as hostId; an existing room can only
+        // be written by the hostId stored in it.
+        ".write": "auth != null && ((!data.exists() && newData.child('hostId').val() == auth.uid) || data.child('hostId').val() == auth.uid)",
+        // Viewers may raise the like counter of a room that exists — by a
+        // sensible step, never down, never reset.
+        "likeCount": {
+          ".write": "auth != null && data.parent().exists()",
+          ".validate": "newData.isNumber() && newData.val() >= 0 && (!data.exists() || (newData.val() >= data.val() && newData.val() <= data.val() + 1000))"
+        }
       }
     },
 
@@ -75,7 +79,13 @@
     "liveChats": {
       "$roomId": {
         ".read":  "auth != null",
-        ".write": "auth != null"
+        // PRIVACY-001: members can only add messages in their own name and
+        // delete their own; the room's host can delete any message. Nobody can
+        // edit someone else's message or wipe the whole chat.
+        "$msgId": {
+          ".write": "auth != null && ((!data.exists() && newData.child('uid').val() == auth.uid) || (!newData.exists() && (data.child('uid').val() == auth.uid || root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid)))",
+          ".validate": "!newData.exists() || (newData.hasChildren(['uid', 'text']) && newData.child('text').isString() && newData.child('text').val().length <= 1000)"
+        }
       }
     },
 

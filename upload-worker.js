@@ -2607,15 +2607,24 @@ async function _fcmSendAll(token, tokens, data) {
   return { sent, dead };
 }
 
+// Tokens live in users/{uid}/private/account (PRIVACY-001); older ones may
+// still be on the public users/{uid} doc until the member's data is moved.
 async function _pushToUser(gTok, targetUid, user, data) {
-  const tokens = Array.from(new Set((Array.isArray(user.fcmTokens) ? user.fcmTokens : []).filter(t => typeof t === 'string' && t)));
+  const priv = await _adminGet(gTok, `users/${targetUid}/private/account`).catch(() => null);
+  const privTokens = (priv && Array.isArray(priv.data.fcmTokens)) ? priv.data.fcmTokens : [];
+  const pubTokens  = Array.isArray(user.fcmTokens) ? user.fcmTokens : [];
+  const tokens = Array.from(new Set(privTokens.concat(pubTokens).filter(t => typeof t === 'string' && t)));
   if (!tokens.length) return { sent: 0, tokens: 0, removed: 0 };
   const r = await _fcmSendAll(gTok, tokens.slice(0, 20), data);
   if (r.dead.length) {
-    await _adminCommit(gTok, [{ transform: {
-      document: _docName('users/' + targetUid),
+    const rm = path => ({ transform: {
+      document: _docName(path),
       fieldTransforms: [{ fieldPath: 'fcmTokens', removeAllFromArray: { values: r.dead.map(s => ({ stringValue: s })) } }],
-    } }]);
+    } });
+    const writes = [];
+    if (privTokens.some(t => r.dead.includes(t))) writes.push(rm(`users/${targetUid}/private/account`));
+    if (pubTokens.some(t => r.dead.includes(t)))  writes.push(rm('users/' + targetUid));
+    if (writes.length) await _adminCommit(gTok, writes);
   }
   return { sent: r.sent, tokens: tokens.length, removed: r.dead.length };
 }
