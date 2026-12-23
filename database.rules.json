@@ -1,46 +1,26 @@
 {
   "rules": {
 
+    // LIVE-FIX-001: "cohosts" is not used by any part of the app and was
+    // writable by every member. Closed. (Old rule: read/write auth != null.)
     "cohosts": {
-      "$liveId": {
-
-        "settings": {
-          ".read":  "auth != null",
-          ".write": "auth != null"
-        },
-
-        "requests": {
-          ".read": "auth != null",
-          "$uid": {
-            ".write": "auth != null"
-          }
-        },
-
-        "active": {
-          ".read": "auth != null",
-          "$uid": {
-            ".write": "auth != null"
-          }
-        },
-
-        "removed": {
-          ".read": "auth != null",
-          "$uid": {
-            ".write": "auth != null"
-          }
-        }
-      }
+      ".read":  false,
+      ".write": false
     },
 
     "liveRooms": {
       // Public read — guests and authenticated users can discover live rooms
       ".read": true,
+      // LIVE-FIX-001: lets the app ask for live rooms only (status == 'live')
+      // or one host's rooms, instead of downloading every room ever made.
+      ".indexOn": ["status", "hostId"],
       "$roomId": {
         // PRIVACY-001: only the room's host may create, change or end it.
         // (Previously ANY signed-in member could overwrite or delete any room.)
         // A new room must name its creator as hostId; an existing room can only
         // be written by the hostId stored in it.
-        ".write": "auth != null && ((!data.exists() && newData.child('hostId').val() == auth.uid) || data.child('hostId').val() == auth.uid)",
+        // LIVE-FIX-001: the Founder may delete rooms (clean-up of old rooms).
+        ".write": "auth != null && ((!data.exists() && newData.child('hostId').val() == auth.uid) || data.child('hostId').val() == auth.uid || (!newData.exists() && auth.token.email == 'christijerina46@gmail.com'))",
         // Viewers may raise the like counter of a room that exists — by a
         // sensible step, never down, never reset.
         "likeCount": {
@@ -56,11 +36,18 @@
         // Without this rule the host's onValue(liveSignaling/{roomId})
         // is permission-denied and it never sees viewerReady — the root
         // cause of viewers being stuck on "Connecting to Live...".
-        ".read": "auth != null",
+        //
+        // LIVE-FIX-001: only the host reads the whole room (it holds every
+        // viewer's connection details) and only the host or the Founder may
+        // clear it. Each viewer's branch is named <their uid>_<session>, and
+        // only that viewer and the host may read or write it. Before this, any
+        // member could read or rewrite any viewer's connection.
+        ".read":  "auth != null && root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid",
+        ".write": "auth != null && (root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid || (!newData.exists() && auth.token.email == 'christijerina46@gmail.com'))",
 
         "$viewerId": {
-          ".read":  "auth != null",
-          ".write": "auth != null"
+          ".read":  "auth != null && ($viewerId.beginsWith(auth.uid + '_') || root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid)",
+          ".write": "auth != null && ($viewerId.beginsWith(auth.uid + '_') || root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid)"
         }
       }
     },
@@ -69,9 +56,14 @@
       "$roomId": {
         // Host reads the entire presence node to count viewers.
         ".read":  "auth != null",
+        // LIVE-FIX-001: only the host (or the Founder, for clean-up) may clear
+        // the room's viewer list. A viewer may only add or remove their own
+        // entry, named <their uid>_<session> and carrying their own uid, so
+        // nobody can fake viewers or remove other people.
+        ".write": "auth != null && (root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid || (!newData.exists() && auth.token.email == 'christijerina46@gmail.com'))",
         "$sessionId": {
-          ".read":  "auth != null",
-          ".write": "auth != null"
+          ".write": "auth != null && ($sessionId.beginsWith(auth.uid + '_') || root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid)",
+          ".validate": "!newData.exists() || newData.child('uid').val() == auth.uid || root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid"
         }
       }
     },
@@ -79,6 +71,9 @@
     "liveChats": {
       "$roomId": {
         ".read":  "auth != null",
+        // LIVE-FIX-001: the host or the Founder may delete a room's whole chat
+        // (clean-up of old rooms). Only deleting — not rewriting.
+        ".write": "auth != null && !newData.exists() && (root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid || auth.token.email == 'christijerina46@gmail.com')",
         // PRIVACY-001: members can only add messages in their own name and
         // delete their own; the room's host can delete any message. Nobody can
         // edit someone else's message or wipe the whole chat.
@@ -89,36 +84,46 @@
       }
     },
 
+    // LIVE-FIX-001: not used by any part of the app and was writable by
+    // every member. Closed. (Old rule: read/write auth != null.)
     "liveSignal": {
-      "$roomId": {
-        ".read":  "auth != null",
-        ".write": "auth != null"
-      }
+      ".read":  false,
+      ".write": false
     },
 
+    // LIVE-FIX-001: not used by any part of the app and was writable by
+    // every member. Closed. (Old rule: read/write auth != null.)
     "liveConnections": {
-      "$roomId": {
-        ".read":  "auth != null",
-        ".write": "auth != null"
-      }
+      ".read":  false,
+      ".write": false
     },
 
+    // LIVE-FIX-001: not used by any part of the app and was writable by
+    // every member. Closed. (Old rule: read/write auth != null.)
     "studioLiveConnections": {
-      "$hostUid": {
-        ".read":  "auth != null",
-        ".write": "auth != null"
-      }
+      ".read":  false,
+      ".write": false
     },
 
     "guestRequests": {
       "$roomId": {
-        ".read":  "auth != null",
-        ".write": "auth != null"
+        // LIVE-FIX-001: the host sees the room's join requests; a viewer may
+        // only send (as 'pending') or withdraw their own; only the host may
+        // accept or decline. Before this, any member could rewrite any request,
+        // including approving themselves.
+        ".read":  "auth != null && root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid",
+        ".write": "auth != null && (root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid || (!newData.exists() && auth.token.email == 'christijerina46@gmail.com'))",
+        "$uid": {
+          ".read":  "auth != null && auth.uid == $uid",
+          ".write": "auth != null && auth.uid == $uid && (!newData.exists() || newData.child('status').val() == 'pending')"
+        }
       }
     },
 
     "guestSignaling": {
       "$roomId": {
+        // LIVE-FIX-001: host or Founder may clear the whole room (clean-up).
+        ".write": "auth != null && !newData.exists() && (root.child('liveRooms').child($roomId).child('hostId').val() == auth.uid || auth.token.email == 'christijerina46@gmail.com')",
         "$guestUid": {
           // The guest may read/write their own signaling branch.
           // The host of this room (liveRooms/$roomId/hostId == auth.uid) may
@@ -129,18 +134,18 @@
       }
     },
 
+    // LIVE-FIX-001: not used by any part of the app and was writable by
+    // every member. Closed. (Old rule: read/write auth != null.)
     "liveGuests": {
-      "$roomId": {
-        ".read":  "auth != null",
-        ".write": "auth != null"
-      }
+      ".read":  false,
+      ".write": false
     },
 
+    // LIVE-FIX-001: not used by any part of the app and was writable by
+    // every member. Closed. (Old rule: read/write auth != null.)
     "guestViewerSignaling": {
-      "$roomId": {
-        ".read":  "auth != null",
-        ".write": "auth != null"
-      }
+      ".read":  false,
+      ".write": false
     },
 
     "stormRooms": {

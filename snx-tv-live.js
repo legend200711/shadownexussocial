@@ -139,7 +139,10 @@
     if (_roomsOff) return;
     const rt = _rt(), db = _rdb();
     if (!rt || !db) { _rooms = []; return; }
-    const r = rt.ref(db, 'liveRooms');
+    // LIVE-FIX-001: live rooms only, not every room ever made.
+    const r = (typeof rt.query === 'function')
+      ? rt.query(rt.ref(db, 'liveRooms'), rt.orderByChild('status'), rt.equalTo('live'))
+      : rt.ref(db, 'liveRooms');
     const cb = snap => {
       const all = snap.val() || {};
       const byHost = {};

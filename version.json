@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-PRIVACY-001",
-  "swVersion": "v116",
+  "buildId": "SNS-2026-LIVE-FIX-001",
+  "swVersion": "v117",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-PRIVACY-001: Emails, push tokens and alert queues move out of public profiles into owner-only storage; only a live room's host can change it; live chat and stories can only be edited by their authors."
+  "note": "SNS-2026-LIVE-FIX-001: Only a stream's host can approve guests; viewer connection details and viewer lists can only be changed by their owner or the host; unused open live paths closed; the app loads only live streams instead of every past stream; streams that ended over a day ago are cleaned up."
 }
