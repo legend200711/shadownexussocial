@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-NOMUX-001">
+<meta name="snx-commit" content="SNS-2026-CONVDEL-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -2205,6 +2205,13 @@ img.post-media-preview::before {
 .inbox-conv-pin-icon { font-size: 9px; color: rgba(255,200,0,0.7); }
 .inbox-conv-preview { font-size: 11.5px; color: #3a6a8a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .inbox-conv-item.unread .inbox-conv-preview { color: #7aaac8; font-weight: 600; }
+.inbox-conv-del-btn {   /* CONV-DELETE-BTN: visible delete on each inbox row */
+    flex-shrink: 0; margin-left: 6px; width: 32px; height: 32px; border-radius: 8px;
+    background: none; border: none; color: #4a6a8a; font-size: 15px; cursor: pointer;
+    display: flex; align-items: center; justify-content: center; opacity: .75;
+    transition: color .15s, background .15s, opacity .15s;
+}
+.inbox-conv-del-btn:hover, .inbox-conv-del-btn:focus-visible { color: #ff5a6e; background: rgba(255,60,80,0.12); opacity: 1; }
 .inbox-conv-unread-badge {
     flex-shrink: 0; background: linear-gradient(135deg,#00cc66,#00ff88);
     color: #001a0a; font-size: 10px; font-weight: 800;
@@ -2316,6 +2323,7 @@ img.post-media-preview::before {
 }
 #inboxDelConvModal.open { display: flex; }
 .inbox-del-card {
+    position: relative; z-index: 1;   /* CONV-DELETE-FIX: sit above the tap-to-close backdrop */
     background: linear-gradient(160deg,#120815,#100a20);
     border: 1px solid rgba(255,51,80,0.35); border-radius: 16px;
     width: min(380px, 90vw); padding: 24px 22px;
@@ -7900,6 +7908,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                     <div class="inbox-chat-hdr-sub"  id="inboxChatHdrSub">—</div>
                 </div>
                 <button class="inbox-chat-hdr-btn" title="View profile" onclick="inboxOpenPartnerProfile()">👤</button>
+                <button class="inbox-chat-hdr-btn" id="inboxConvDeleteBtn" title="Delete conversation" aria-label="Delete conversation" onclick="if(window._ibActiveUidGet)inboxConfirmDeleteConv(window._ibActiveUidGet())">🗑</button>
                 <button class="inbox-chat-hdr-btn" id="inboxConvOptionsBtn" title="More options" onclick="inboxOpenConvOptions(event)">⋯</button>
             </div>
 
@@ -17756,6 +17765,9 @@ body.arcade-fs-ios body::after { display:none !important; }
                 <div class="inbox-conv-preview">${previewText}</div>
             </div>
             ${badge}
+            <button class="inbox-conv-del-btn" type="button" title="Delete conversation" aria-label="Delete conversation with ${esc(otherName||'this person')}"
+                onclick="event.stopPropagation();inboxConfirmDeleteConv('${esc(otherUid)}')"
+                ontouchstart="event.stopPropagation()">🗑</button>
         </div>`;
     }
 
@@ -18480,6 +18492,8 @@ body.arcade-fs-ios body::after { display:none !important; }
         if (!_ibActiveUid) return;
         if (typeof viewProfile === 'function') viewProfile(_ibActiveUid);
     };
+
+    window._ibActiveUidGet = function() { return _ibActiveUid; };   // CONV-DELETE-BTN
 
     // ── Open conversation options (⋯ button in chat header) ──
     window.inboxOpenConvOptions = function(e) {
@@ -31720,7 +31734,7 @@ window.switchAdminTab = function(tab) {
 <script src="profile-theme.js?v=SNS-2026-ALBUM-PRIVACY-001"></script>
 
 <!-- ── Shadow Nexus Platform Upgrade (Status, Announcements, Search, Security, Maintenance, Audit) ── -->
-<script src="shadow-nexus-upgrade.js?v=SNS-2026-NOMUX-001"></script>
+<script src="shadow-nexus-upgrade.js?v=SNS-2026-CONVDEL-001"></script>
 
 
 <!-- ████████████████████████████████████████████████████████████
@@ -32165,8 +32179,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-NOMUX-001';
-  var SW_VER   = 'v129';
+  var BUILD_ID = 'SNS-2026-CONVDEL-001';
+  var SW_VER   = 'v130';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32444,10 +32458,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-NOMUX-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-CONVDEL-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v129' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v130' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32562,7 +32576,7 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-NOMUX-001';
+  var _SNX_BUILD    = 'SNS-2026-CONVDEL-001';
   var _SNX_SW_VER   = 'v117';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
@@ -34221,7 +34235,7 @@ window.snxFounderPanelCleanup = (function() {
      Must load AFTER snx-adaptive-performance.js so getPerfMode() works.
      Build: SNS-2026-STAGE2B-001
      ═══════════════════════════════════════════════════════════ -->
-<script src="snx-feature-loader.js?v=SNS-2026-NOMUX-001"></script>
+<script src="snx-feature-loader.js?v=SNS-2026-CONVDEL-001"></script>
 <!-- Shadow Nexus TV creator credit on profiles (small, read-only; removable) -->
 <script src="snx-tv-credit.js?v=SNS-2026-TV-CREDIT-001" defer></script>
 

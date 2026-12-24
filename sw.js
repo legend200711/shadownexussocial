@@ -38,8 +38,8 @@
  *   v100
  */
 
-const CACHE_VERSION = 'v129';
-const BUILD_ID      = 'SNS-2026-NOMUX-001';
+const CACHE_VERSION = 'v130';
+const BUILD_ID      = 'SNS-2026-CONVDEL-001';
 const CACHE_NAME    = `shadow-nexus-${CACHE_VERSION}`;
 const MEDIA_CACHE   = `shadow-nexus-media-${CACHE_VERSION}`;
 
