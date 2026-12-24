@@ -2443,6 +2443,8 @@ async function handleTvDeleteMedia(request, env, cors, sec) {
 //
 // Needs ONE secret: FCM_SERVICE_ACCOUNT = the Firebase service-account JSON
 //   npx wrangler secret put FCM_SERVICE_ACCOUNT < service-account.json
+// (FIREBASE_SERVICE_ACCOUNT or FIREBASE_SERVICE_KEY also work if they hold that
+// JSON.) GET /push/status says whether a usable key is set.
 // Without it both endpoints answer 503 { configured:false } and the app keeps
 // using its old in-app queue — nothing breaks.
 // ═════════════════════════════════════════════════════════════════════════════
@@ -2468,15 +2470,63 @@ function _pushRateOk(key, limit) {
   return true;
 }
 
+// PUSH-KEY-001: the key may be stored under any of these names. The worker
+// already holds FIREBASE_SERVICE_KEY; it is used only if it really is a
+// service-account key (JSON with client_email + private_key, optionally
+// base64-encoded). Names are tried in this order.
+const PUSH_KEY_NAMES = ['FCM_SERVICE_ACCOUNT', 'FIREBASE_SERVICE_ACCOUNT', 'FIREBASE_SERVICE_KEY'];
+
+function _parseServiceAccount(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') return (raw.client_email && raw.private_key) ? raw : null;
+  const str = String(raw).trim();
+  for (const text of [str, (() => { try { return atob(str); } catch (_) { return ''; } })()]) {
+    if (!text || text[0] !== '{') continue;
+    try {
+      const sa = JSON.parse(text);
+      if (sa && sa.client_email && sa.private_key) return sa;
+    } catch (_) {}
+  }
+  return null;
+}
+
+// { sa, name } for the first valid key, or null.
+function _pushServiceAccountInfo(env) {
+  for (const name of PUSH_KEY_NAMES) {
+    const sa = _parseServiceAccount(env[name]);
+    if (sa) return { sa, name };
+  }
+  return null;
+}
+
 function _pushServiceAccount(env) {
   // Same Firebase service-account key serves push and admin actions.
-  const raw = env.FCM_SERVICE_ACCOUNT || env.FIREBASE_SERVICE_ACCOUNT;
-  if (!raw) return null;
-  try {
-    const sa = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    if (!sa.client_email || !sa.private_key) return null;
-    return sa;
-  } catch (_) { return null; }
+  const info = _pushServiceAccountInfo(env);
+  return info ? info.sa : null;
+}
+
+// GET /push/status — public, says only whether push is set up. Never returns
+// any part of the key. The Google check is cached (token ~1 h, failure 5 min).
+let _pushStatusCache = null;   // { at, body }
+async function handlePushStatus(request, env, cors, sec) {
+  if (request.method !== 'GET') return _pushJson({ error: 'Method not allowed' }, 405, cors, sec);
+  if (_pushStatusCache && Date.now() - _pushStatusCache.at < (_pushStatusCache.body.keyWorks ? 3600e3 : 300e3)) {
+    return _pushJson(_pushStatusCache.body, 200, cors, sec);
+  }
+  const info = _pushServiceAccountInfo(env);
+  const body = {
+    configured:     !!info,
+    keyName:        info ? info.name : null,
+    projectMatches: info ? (!info.sa.project_id || info.sa.project_id === FIRESTORE_PROJECT_ID) : null,
+    keyWorks:       false,
+    namesChecked:   PUSH_KEY_NAMES.map(n => ({ name: n, present: !!env[n], validKey: !!_parseServiceAccount(env[n]) })),
+  };
+  if (info) {
+    try { await _googleAccessToken(env); body.keyWorks = true; }
+    catch (e) { body.keyError = String(e && e.message || 'failed').replace(/[A-Za-z0-9_-]{30,}/g, '…').slice(0, 120); }
+  }
+  _pushStatusCache = { at: Date.now(), body };
+  return _pushJson(body, 200, cors, sec);
 }
 
 function _b64url(bytes) {
@@ -2854,6 +2904,7 @@ export default {
     if (url.pathname === '/r2/delete') return handleR2Delete(request, env, cors, sec);
 
     // ── Push notifications (FCM HTTP v1) ──
+    if (url.pathname === '/push/status') return handlePushStatus(request, env, cors, sec);
     if (url.pathname === '/push/notify') return handlePushNotify(request, env, cors, sec);
     if (url.pathname === '/push/test')   return handlePushTest(request, env, cors, sec);
 
