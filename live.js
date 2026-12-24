@@ -150,7 +150,15 @@ const _ICE_CONFIG = { iceServers: _STUN_SERVERS };  // kept for backward compat;
  * TURN credentials from LiveKit Cloud's infrastructure.  Self-hosted
  * coturn is now the only TURN provider.
  */
+let _turnFetchedAt = 0;          // LIVE-RELAY-001: reuse credentials for 1 h
+let _turnFetchPromise = null;
 async function _fetchTurnConfig() {
+  if (window.__snxTurnConfig && Date.now() - _turnFetchedAt < 3600e3) return;
+  if (_turnFetchPromise) return _turnFetchPromise;
+  _turnFetchPromise = _fetchTurnConfigNow().finally(() => { _turnFetchPromise = null; });
+  return _turnFetchPromise;
+}
+async function _fetchTurnConfigNow() {
   try {
     const user = _user();
     if (!user) return;
@@ -168,10 +176,14 @@ async function _fetchTurnConfig() {
       return;
     }
 
+    // LIVE-RELAY-001: never hold up a live for more than 4 s.
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const tmo = ctl ? setTimeout(() => ctl.abort(), 4000) : null;
     const resp = await fetch(_WORKER_BASE + '/snx-live/turn', {
       method:  'GET',
       headers: { 'Authorization': 'Bearer ' + idToken },
-    });
+      signal:  ctl ? ctl.signal : undefined,
+    }).finally(() => { if (tmo) clearTimeout(tmo); });
 
     if (!resp.ok) {
       _log('TURN: worker returned ' + resp.status + ' — STUN-only fallback');
@@ -187,6 +199,7 @@ async function _fetchTurnConfig() {
 
     // Accept all entries (STUN + TURN) from our own coturn server
     window.__snxTurnConfig = servers;
+    _turnFetchedAt = Date.now();
     _log('TURN: configured — ' + servers.length + ' ICE server(s) from self-hosted coturn');
   } catch (e) {
     _log('TURN: fetch failed (' + e.message + ') — STUN-only fallback');
@@ -1661,6 +1674,11 @@ async function _openViewerScreen(roomId) {
   _vgStart(roomId, db, user && user.uid);   // GUESTBOX-001: guest boxes for viewers
   _S.viewSessId = sessId;
   _S.viewUnsubs = [];
+  // LIVE-RELAY-001: viewers get relay (TURN) servers too — started now, awaited
+  // just before the peer connection is made, so it never delays the screen.
+  const turnReady = _fetchTurnConfig().catch(() => {});
+  let viewerClosed = false;
+  _S.viewUnsubs.push(() => { viewerClosed = true; });   // run by _cleanupViewer
 
   _vLog('room-found', 'roomId=' + roomId + ' sessId=' + sessId);
   _setViewerStatus('connecting');
@@ -1757,6 +1775,9 @@ async function _openViewerScreen(roomId) {
     _setViewerStatus('negotiating');
 
     try {
+      pc = 'pending';                 // LIVE-RELAY-001: hold the "only once" guard while waiting
+      await turnReady;
+      if (viewerClosed || _S.viewSessId !== sessId) return;   // viewer left while waiting
       pc = new RTCPeerConnection(_buildIceConfig());
       _S.viewPc = pc;
       _vLog('peer-created', 'roomId=' + roomId);

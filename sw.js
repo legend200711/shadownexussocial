@@ -38,8 +38,8 @@
  *   v100
  */
 
-const CACHE_VERSION = 'v121';
-const BUILD_ID      = 'SNS-2026-LIVE-CLEANUP-003';
+const CACHE_VERSION = 'v122';
+const BUILD_ID      = 'SNS-2026-LIVE-RELAY-001';
 const CACHE_NAME    = `shadow-nexus-${CACHE_VERSION}`;
 const MEDIA_CACHE   = `shadow-nexus-media-${CACHE_VERSION}`;
 

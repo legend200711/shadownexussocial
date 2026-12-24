@@ -372,10 +372,11 @@ async function handleSnxLiveTurn(request, env, cors, sec) {
   const timestamp = Math.floor(Date.now() / 1000) + ttl;
   const username  = timestamp + ':' + uid;
 
-  // HMAC-SHA256(username, turnSecret) → base64
+  // HMAC-SHA1(username, turnSecret) → base64. coturn's time-limited (REST API)
+  // credentials are SHA-1; SHA-256 passwords are rejected (LIVE-RELAY-001).
   const enc = new TextEncoder();
   const key  = await crypto.subtle.importKey(
-    'raw', enc.encode(turnSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+    'raw', enc.encode(turnSecret), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']
   );
   const sigBuf    = await crypto.subtle.sign('HMAC', key, enc.encode(username));
   const credential = btoa(String.fromCharCode(...new Uint8Array(sigBuf)));
