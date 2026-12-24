@@ -350,6 +350,7 @@ async function handleSnxLiveStatus(request, env, cors, sec) {
     livekitConfigured: lk,
     livekitHost: lk ? String(env.LIVEKIT_URL).replace(/^wss?:\/\//, '').replace(/\/.*$/, '') : null,
     keyWorks: false,
+    replay: lk && _replayConfigured(env),     // REPLAY-001: live replays available
   };
   if (lk) {
     try {
@@ -509,6 +510,173 @@ async function handleMuxStatus(request, env, cors, sec) {
   }
   _muxStatusCache = { at: Date.now(), body };
   return _muxJson(body, 200, cors, sec);
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  REPLAY-001 — live replays
+//  The host turns on "Save replay"; LiveKit's recorder (egress) records the
+//  room (host + guest boxes) as one MP4 straight into the R2 bucket at
+//  replays/{hostUid}/{roomId}-{time}.mp4, served by this worker like every
+//  other R2 file. After the live the host posts it or throws it away.
+//  Needs secrets R2_S3_ACCESS_KEY_ID + R2_S3_SECRET_ACCESS_KEY (an R2 API
+//  token with write access to the bucket) and CLOUDFLARE_ACCOUNT_ID.
+//  Bucket name: R2_BUCKET_NAME (default 'legend'). SNX_REPLAY = 'off' turns
+//  it off. Only the room's host (from the database) can use these.
+// ══════════════════════════════════════════════════════════════════════════════
+const REPLAY_MAX_PER_DAY = 10;            // recordings started per host per day
+const _replayMem = new Map();             // fallback store when KV is missing
+const _EGRESS_STATUS = ['EGRESS_STARTING', 'EGRESS_ACTIVE', 'EGRESS_ENDING', 'EGRESS_COMPLETE', 'EGRESS_FAILED', 'EGRESS_ABORTED', 'EGRESS_LIMIT_REACHED'];
+
+function _replayConfigured(env) {
+  return !!(env.R2_S3_ACCESS_KEY_ID && env.R2_S3_SECRET_ACCESS_KEY && env.CLOUDFLARE_ACCOUNT_ID && env.BUCKET) && env.SNX_REPLAY !== 'off';
+}
+function _replayJson(body, status, cors, sec) {
+  return new Response(JSON.stringify(body),
+    { status, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }) });
+}
+async function _replayGet(env, k) {
+  if (env.AI_RL && env.AI_RL.get) { try { const v = await env.AI_RL.get(k); return v ? JSON.parse(v) : null; } catch (_) {} }
+  return _replayMem.get(k) || null;
+}
+async function _replayPut(env, k, v, ttl) {
+  if (env.AI_RL && env.AI_RL.put) { try { await env.AI_RL.put(k, JSON.stringify(v), { expirationTtl: ttl || 172800 }); return; } catch (_) {} }
+  _replayMem.set(k, v);
+}
+async function _replayDel(env, k) {
+  if (env.AI_RL && env.AI_RL.delete) { try { await env.AI_RL.delete(k); } catch (_) {} }
+  _replayMem.delete(k);
+}
+async function _lkEgress(env, method, body) {
+  const now = Math.floor(Date.now() / 1000);
+  const jwt = await signLiveKitJwt(env.LIVEKIT_API_KEY, env.LIVEKIT_API_SECRET, {
+    iss: env.LIVEKIT_API_KEY, sub: 'snx-worker', nbf: now - 10, exp: now + 60,
+    video: { roomRecord: true },
+  });
+  const base = String(env.LIVEKIT_URL).replace(/^wss:/, 'https:').replace(/^ws:/, 'http:').replace(/\/+$/, '');
+  const r = await fetch(base + '/twirp/livekit.Egress/' + method, {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  return { ok: r.ok, status: r.status, data: j };
+}
+function _egressStatus(x) {
+  const v = x && x.status;
+  return typeof v === 'number' ? (_EGRESS_STATUS[v] || String(v)) : (v || 'EGRESS_STARTING');
+}
+// Body { roomName } + host check. Returns { uid, roomName, room } or a Response.
+async function _replayHost(request, env, cors, sec, needLive) {
+  let uid;
+  try { uid = await _requireAuth(request, env); } catch (e) { return _replayJson({ error: e.message }, e.status || 401, cors, sec); }
+  let roomName = '';
+  if (request.method === 'GET') roomName = new URL(request.url).searchParams.get('room') || '';
+  else { try { roomName = ((await request.json()) || {}).roomName || ''; } catch (_) {} }
+  if (!SNX_ROOM_NAME_RE.test(roomName)) return _replayJson({ error: 'roomName is required' }, 400, cors, sec);
+  const room = await _snxLiveRoom(env, roomName);
+  if (!room || room.hostId !== uid) return _replayJson({ error: 'Only the host can do this' }, 403, cors, sec);
+  if (needLive && room.status !== 'live') return _replayJson({ error: 'This live is not live' }, 409, cors, sec);
+  return { uid, roomName, room };
+}
+
+// POST /snx-live/record/start { roomName }
+async function handleReplayStart(request, env, cors, sec) {
+  if (request.method !== 'POST') return _replayJson({ error: 'Method not allowed' }, 405, cors, sec);
+  const h = await _replayHost(request, env, cors, sec, true);
+  if (h instanceof Response) return h;
+  if (!_lkConfigured(env) || !_replayConfigured(env)) return _replayJson({ error: 'Replays are not set up' }, 503, cors, sec);
+  const recKey = 'replay:' + h.roomName;
+  const existing = await _replayGet(env, recKey);
+  if (existing && existing.egressId) return _replayJson({ recording: true, already: true }, 200, cors, sec);
+
+  const day = Math.floor(Date.now() / 86400e3);
+  const quotaKey = 'replayq:' + h.uid + ':' + day;
+  const used = (await _replayGet(env, quotaKey)) || 0;
+  if (used >= REPLAY_MAX_PER_DAY) return _replayJson({ error: 'Replay limit reached for today' }, 429, cors, sec);
+
+  const key = 'replays/' + h.uid + '/' + h.roomName + '-' + Date.now() + '.mp4';
+  const r = await _lkEgress(env, 'StartRoomCompositeEgress', {
+    room_name: h.roomName,
+    layout: 'grid',
+    file_outputs: [{
+      file_type: 'MP4',
+      filepath: key,
+      disable_manifest: true,
+      s3: {
+        access_key: env.R2_S3_ACCESS_KEY_ID,
+        secret: env.R2_S3_SECRET_ACCESS_KEY,
+        region: 'auto',
+        endpoint: 'https://' + env.CLOUDFLARE_ACCOUNT_ID + '.r2.cloudflarestorage.com',
+        bucket: env.R2_BUCKET_NAME || 'legend',
+        force_path_style: true,
+      },
+    }],
+  }).catch(() => ({ ok: false, status: 502, data: {} }));
+  const egressId = r.data && (r.data.egress_id || r.data.egressId);
+  if (!r.ok || !egressId) {
+    return _replayJson({ error: 'Recording could not start (' + r.status + ')' }, 502, cors, sec);
+  }
+  await _replayPut(env, recKey, { egressId, key, uid: h.uid, startedAt: Date.now() });
+  await _replayPut(env, quotaKey, used + 1, 90000);
+  return _replayJson({ recording: true }, 200, cors, sec);
+}
+
+// POST /snx-live/record/stop { roomName }
+async function handleReplayStop(request, env, cors, sec) {
+  if (request.method !== 'POST') return _replayJson({ error: 'Method not allowed' }, 405, cors, sec);
+  const h = await _replayHost(request, env, cors, sec, false);
+  if (h instanceof Response) return h;
+  const rec = await _replayGet(env, 'replay:' + h.roomName);
+  if (!rec || !rec.egressId) return _replayJson({ error: 'Not recording' }, 404, cors, sec);
+  if (!_lkConfigured(env)) return _replayJson({ error: 'LiveKit not configured' }, 503, cors, sec);
+  const r = await _lkEgress(env, 'StopEgress', { egress_id: rec.egressId }).catch(() => ({ ok: false, status: 502 }));
+  // already finished counts as stopped
+  return _replayJson({ stopped: r.ok || r.status === 412 || r.status === 400 }, 200, cors, sec);
+}
+
+// GET /snx-live/replay?room=X — recording | processing | ready | failed | none
+async function handleReplayCheck(request, env, cors, sec) {
+  if (request.method !== 'GET') return _replayJson({ error: 'Method not allowed' }, 405, cors, sec);
+  const h = await _replayHost(request, env, cors, sec, false);
+  if (h instanceof Response) return h;
+  const rec = await _replayGet(env, 'replay:' + h.roomName);
+  if (!rec || !rec.egressId) return _replayJson({ state: 'none' }, 200, cors, sec);
+  let st = 'EGRESS_ACTIVE', info = null;
+  if (_lkConfigured(env)) {
+    const r = await _lkEgress(env, 'ListEgress', { egress_id: rec.egressId }).catch(() => ({ ok: false }));
+    info = r.ok && r.data && r.data.items && r.data.items[0];
+    if (info) st = _egressStatus(info);
+  }
+  const out = { state: 'processing' };
+  if (st === 'EGRESS_STARTING' || st === 'EGRESS_ACTIVE') out.state = 'recording';
+  if (st === 'EGRESS_FAILED' || st === 'EGRESS_ABORTED') { out.state = 'failed'; out.reason = (info && info.error) ? String(info.error).slice(0, 120) : st; }
+  if (st === 'EGRESS_COMPLETE' || st === 'EGRESS_LIMIT_REACHED') {
+    const head = await env.BUCKET.head(rec.key).catch(() => null);
+    if (head && head.size > 0) {
+      out.state = 'ready';
+      out.url = new URL(request.url).origin + '/' + rec.key;
+      out.size = head.size;
+      const fr = info && (info.file_results || info.fileResults || [])[0];
+      const ns = fr && Number(fr.duration);
+      if (ns) out.duration = Math.round(ns / 1e9);
+    } else {
+      out.state = 'failed'; out.reason = 'no file';
+    }
+  }
+  return _replayJson(out, 200, cors, sec);
+}
+
+// POST /snx-live/replay/discard { roomName } — host throws the replay away.
+async function handleReplayDiscard(request, env, cors, sec) {
+  if (request.method !== 'POST') return _replayJson({ error: 'Method not allowed' }, 405, cors, sec);
+  const h = await _replayHost(request, env, cors, sec, false);
+  if (h instanceof Response) return h;
+  const rec = await _replayGet(env, 'replay:' + h.roomName);
+  if (!rec || !rec.key) return _replayJson({ discarded: true }, 200, cors, sec);
+  if (!rec.key.startsWith('replays/' + h.uid + '/')) return _replayJson({ error: 'Forbidden' }, 403, cors, sec);
+  try { await env.BUCKET.delete(rec.key); } catch (_) {}
+  await _replayDel(env, 'replay:' + h.roomName);
+  return _replayJson({ discarded: true }, 200, cors, sec);
 }
 
 // ── LIVEKIT-001: LiveKit Cloud helpers ───────────────────────────────────────
@@ -3127,6 +3295,11 @@ export default {
     if (url.pathname === '/snx-live/room')         return handleSnxLiveRoom(request, env, cors, sec);
     if (url.pathname === '/snx-live/token')        return handleSnxLiveToken(request, env, cors, sec);
     if (url.pathname === '/snx-live/status')       return handleSnxLiveStatus(request, env, cors, sec);
+    // REPLAY-001: live replays (LiveKit records into R2)
+    if (url.pathname === '/snx-live/record/start')   return handleReplayStart(request, env, cors, sec);
+    if (url.pathname === '/snx-live/record/stop')    return handleReplayStop(request, env, cors, sec);
+    if (url.pathname === '/snx-live/replay')         return handleReplayCheck(request, env, cors, sec);
+    if (url.pathname === '/snx-live/replay/discard') return handleReplayDiscard(request, env, cors, sec);
     // MUX-001: video uploads through Mux
     if (url.pathname === '/mux/status')            return handleMuxStatus(request, env, cors, sec);
     if (url.pathname === '/mux/upload')            return handleMuxUploadCreate(request, env, cors, sec);

@@ -515,6 +515,190 @@ function _sfuAvailable() {
   return typeof window.snxSfu === 'object' && window.snxSfu !== null;
 }
 
+/* ── [REPLAY-001] Live replays ─────────────────────────────────────────────
+   "Save replay" on the Go Live screen (shown only when the worker says
+   replays are set up). LiveKit records the room into R2; after the live the
+   host gets a preview with "Post replay" (a normal video post) or "Skip"
+   (deletes the recording). Recording needs the LiveKit connection. */
+const _REPLAY_POLL_MS = 3000;
+const _REPLAY_WAIT_MS = 6 * 60 * 1000;
+let _replayAvail = null;   // cached worker answer
+
+async function _replayAvailable() {
+  if (_replayAvail !== null) return _replayAvail;
+  try {
+    const r = await fetch(_WORKER_BASE + '/snx-live/status', { cache: 'no-store' });
+    const j = await r.json();
+    _replayAvail = !!(r.ok && j && j.provider === 'livekit' && j.replay);
+  } catch (_) { _replayAvail = false; }
+  return _replayAvail;
+}
+
+async function _replayApi(method, path, body, timeoutMs) {
+  const auth = window._snxAuth;
+  if (!auth || !auth.currentUser) throw new Error('Not signed in');
+  const idToken = await auth.currentUser.getIdToken();
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const tmo = ctl && timeoutMs ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+  try {
+    const r = await fetch(_WORKER_BASE + path, {
+      method,
+      headers: Object.assign({ 'Authorization': 'Bearer ' + idToken }, body ? { 'Content-Type': 'application/json' } : {}),
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctl ? ctl.signal : undefined,
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { const e = new Error(j.error || ('failed (' + r.status + ')')); e.status = r.status; throw e; }
+    return j;
+  } finally { if (tmo) clearTimeout(tmo); }
+}
+
+// Go Live screen: show the switch when replays are available.
+async function _replaySetupOption() {
+  const opt = _el('snxLiveReplayOpt'), box = _el('snxLiveReplayToggle');
+  if (!opt || !box) return;
+  let on = false;
+  try { on = localStorage.getItem('snxReplayOn') === '1'; } catch (_) {}
+  box.checked = on;
+  box.addEventListener('change', () => { try { localStorage.setItem('snxReplayOn', box.checked ? '1' : '0'); } catch (_) {} });
+  if (await _replayAvailable()) opt.style.display = '';
+}
+
+function _replayBadge(show) {
+  const stage = _getStage();
+  if (!stage) return;
+  let b = stage.querySelector('.snx-live-rec');
+  if (show && !b) {
+    b = document.createElement('div');
+    b.className = 'snx-live-rec';
+    b.textContent = '● REC';
+    b.title = 'This live is being saved as a replay';
+    stage.appendChild(b);
+  } else if (!show && b) b.remove();
+}
+
+async function _hostReplayStart(roomId) {
+  if (!_S.hostReplayWanted || _S.hostRec || _S.hostRoomId !== roomId || _S.hostEnded) return;
+  try {
+    await _replayApi('POST', '/snx-live/record/start', { roomName: roomId }, 10000);
+    if (_S.hostRoomId !== roomId || _S.hostEnded) { _hostReplayStop(roomId); return; }   // ended meanwhile
+    _S.hostRec = { roomId };
+    _replayBadge(true);
+    _log('[REPLAY] recording started');
+  } catch (e) {
+    console.warn('[REPLAY] could not start recording:', e && e.message);
+    if (typeof toastNotification === 'function') toastNotification('📼 The replay could not be started — this live is not being saved.');
+  }
+}
+
+async function _hostReplayStop(roomId) {
+  _replayBadge(false);
+  try { await _replayApi('POST', '/snx-live/record/stop', { roomName: roomId }, 6000); }
+  catch (e) { console.warn('[REPLAY] stop:', e && e.message); }
+}
+
+// End screen: wait for the replay, then let the host post or skip it.
+function _replayEndPanel(roomId, title) {
+  const ended = document.querySelector('.snx-live-ended');
+  if (!ended) return;
+  const back = _el('snxLiveEndedBack');
+  const p = document.createElement('div');
+  p.className = 'snx-replay-panel';
+  p.id = 'snxReplayPanel';
+  p.innerHTML = '<div class="snx-replay-msg" id="snxReplayMsg">📼 Saving your replay…</div>';
+  ended.insertBefore(p, back || null);
+  const msg = () => _el('snxReplayMsg');
+  const t0 = Date.now();
+  let stopped = false;
+  const tick = async () => {
+    if (stopped || !document.body.contains(p)) return;
+    let st = null;
+    try { st = await _replayApi('GET', '/snx-live/replay?room=' + encodeURIComponent(roomId), null, 8000); } catch (_) {}
+    if (!document.body.contains(p)) return;
+    if (st && st.state === 'ready' && st.url) { stopped = true; return _replayShowReady(p, roomId, title, st); }
+    if ((st && st.state === 'failed') || Date.now() - t0 > _REPLAY_WAIT_MS) {
+      stopped = true;
+      const m = msg(); if (m) m.textContent = '📼 The replay could not be saved.';
+      return;
+    }
+    setTimeout(tick, _REPLAY_POLL_MS);
+  };
+  setTimeout(tick, 1500);
+}
+
+function _replayShowReady(p, roomId, title, st) {
+  const mins = st.duration ? Math.max(1, Math.round(st.duration / 60)) + ' min' : '';
+  p.innerHTML =
+    '<div class="snx-replay-msg">📼 Your replay is ready' + (mins ? ' (' + mins + ')' : '') + '</div>' +
+    '<video class="snx-replay-video" controls playsinline preload="metadata"></video>' +
+    '<input class="snx-replay-caption" id="snxReplayCaption" type="text" maxlength="280" placeholder="Say something about it (optional)…">' +
+    '<div class="snx-replay-btns">' +
+      '<button class="snx-replay-post" id="snxReplayPost">📤 Post replay</button>' +
+      '<button class="snx-replay-skip" id="snxReplaySkip">Skip</button>' +
+    '</div>';
+  p.querySelector('video').src = st.url;
+  const postBtn = _el('snxReplayPost'), skipBtn = _el('snxReplaySkip');
+  const done = (text) => { p.innerHTML = '<div class="snx-replay-msg">' + text + '</div>'; };
+  postBtn.addEventListener('click', async () => {
+    postBtn.disabled = true; skipBtn.disabled = true; postBtn.textContent = 'Posting…';
+    try {
+      const cap = (_el('snxReplayCaption') || {}).value || '';
+      await _replayPost(st.url, cap.trim() || ('📼 Live replay' + (title ? ': ' + title : '')));
+      done('✅ Replay posted to the feed.');
+      if (typeof toastNotification === 'function') toastNotification('✅ Replay posted');
+    } catch (e) {
+      console.warn('[REPLAY] post failed:', e && e.message);
+      postBtn.disabled = false; skipBtn.disabled = false; postBtn.textContent = '📤 Post replay';
+      if (typeof toastNotification === 'function') toastNotification('⚠️ Could not post the replay — try again.');
+    }
+  });
+  skipBtn.addEventListener('click', async () => {
+    postBtn.disabled = true; skipBtn.disabled = true;
+    try { await _replayApi('POST', '/snx-live/replay/discard', { roomName: roomId }, 8000); done('🗑 Replay deleted.'); }
+    catch (_) { postBtn.disabled = false; skipBtn.disabled = false; if (typeof toastNotification === 'function') toastNotification('⚠️ Could not delete the replay — try again.'); }
+  });
+}
+
+// A normal video post (same fields as the post composer).
+async function _replayPost(url, text) {
+  const fs = window._snxFirestore;
+  const user = _user();
+  if (!fs || !fs.addDoc || !fs.collection || !fs.db || !user) throw new Error('Not ready');
+  const ud = _userData();
+  const now = Date.now();
+  const ref = await fs.addDoc(fs.collection(fs.db, 'posts'), {
+    postId:       '',
+    uid:          user.uid,
+    authorName:   ud.displayName || user.displayName || '',
+    authorHandle: ud.username || '',
+    authorAvatar: ud.avatar || '',
+    authorBadges: ud.badges || [],
+    authorRole:   ud.role || 'member',
+    authorMoodType:  (ud.profileCustom && ud.profileCustom.moodType)  || ud.moodType  || '',
+    authorMoodValue: (ud.profileCustom && ud.profileCustom.moodValue) || ud.moodValue || '',
+    text:         String(text).slice(0, 280),
+    taggedUsers:  [],
+    mediaUrl:     url,
+    mediaUrls:    [url],
+    imageURL:     url,
+    mediaType:    'video',
+    fileName:     'Live replay.mp4',
+    isLiveReplay: true,
+    timestamp:    now,
+    createdAt:    now,
+    expiresAt:    now + 48 * 60 * 60 * 1000,   // same as other feed posts
+    visibility:   'public',
+    likes:        0,
+    likedBy:      [],
+    comments:     [],
+    repostCount:  0,
+    savedToWall:  true,                       // stays on the host's profile wall
+    savedToAlbum: false,
+  });
+  if (fs.updateDoc && fs.doc) { try { await fs.updateDoc(ref, { postId: ref.id }); } catch (_) {} }
+  return ref.id;
+}
+
 /* ── [LIVEKIT-001] LiveKit media ───────────────────────────────────────────
    Host, accepted guests and viewers send and receive video through LiveKit
    when the worker hands out LiveKit passes. Firebase still holds the room,
@@ -953,6 +1137,7 @@ function _openSetupScreen() {
   }
 
   _startPreview(facingMode);
+  _replaySetupOption();   // REPLAY-001
 
   if (camBtn) camBtn.addEventListener('click', () => {
     camOn = !camOn;
@@ -989,6 +1174,10 @@ function _openSetupScreen() {
     startBtn.disabled = true;
     startBtn.textContent = 'GOING LIVE…';
     _clearErr();
+    const _rt = _el('snxLiveReplayToggle'), _ro = _el('snxLiveReplayOpt');
+    _S.hostReplayWanted = !!(_rt && _rt.checked && _ro && _ro.style.display !== 'none');   // REPLAY-001
+    _S.hostRec = null;
+    _S.hostTitle = titleInput ? titleInput.value.trim() : '';
 
     try {
       await _startLive(user, localStream, titleInput ? titleInput.value.trim() : '', facingMode, camOn, micOn);
@@ -1023,6 +1212,9 @@ function _buildSetupHTML() {
   <div class="snx-live-setup-bottom">
     <input id="snxLiveTitleInput" class="snx-live-title-input"
       type="text" maxlength="80" placeholder="Add a title (optional)…" autocomplete="off">
+    <label class="snx-live-replay-opt" id="snxLiveReplayOpt" style="display:none">
+      <input type="checkbox" id="snxLiveReplayToggle"> 📼 Save replay
+    </label>
     <button class="snx-live-start-btn" id="snxLiveStartBtn">START LIVE</button>
     <div class="snx-live-setup-err" id="snxLiveSetupErr"></div>
   </div>
@@ -1132,8 +1324,12 @@ async function _startLive(user, localStream, title, facingMode, camOn, micOn) {
         _hostLkRetries = 0;
         await _hostLkConnect(user.uid, roomId, localStream);
         _log('[SFU] Host connected and publishing');
+        _hostReplayStart(roomId);   // REPLAY-001
       } catch (sfuErr) {
         console.error('[SFU] Host connect failed — falling back to P2P:', sfuErr.message);
+        if (_S.hostReplayWanted && _S.hostRoomId === roomId && typeof toastNotification === 'function') {
+          toastNotification('📼 Replays need the LiveKit connection — this live is not being saved.');
+        }
         if (_S.hostRoomId === roomId) {
           try { window.snxSfu.disconnect(); } catch (_) {}
           _S.hostSfuToken = null;
@@ -1714,6 +1910,9 @@ async function _endLive(user, roomId, db, presRef, presCb) {
   if (_S.hostEnded) return;
   _S.hostEnded = true;
   _log('Ending live: ' + roomId);
+  const _rec = _S.hostRec && _S.hostRec.roomId === roomId ? _S.hostRec : null;   // REPLAY-001
+  _S.hostRec = null;
+  if (_rec) await _hostReplayStop(roomId);
 
   if (_S.hostHbTimer)       { clearInterval(_S.hostHbTimer);       _S.hostHbTimer       = null; }
   if (_S.hostCountTimer)    { clearInterval(_S.hostCountTimer);    _S.hostCountTimer    = null; }
@@ -1760,6 +1959,7 @@ async function _endLive(user, roomId, db, presRef, presCb) {
   _destroyLiveModerationPanel();
 
   _showOverlay(_buildEndedHTML(true));
+  if (_rec) _replayEndPanel(roomId, _S.hostTitle || '');   // REPLAY-001
   const backBtn = _el('snxLiveEndedBack');
   if (backBtn) backBtn.addEventListener('click', () => {
     _closeOverlay();
