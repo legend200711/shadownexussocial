@@ -2106,3 +2106,33 @@
 
 /* REQ-FIX-001: name tag moved to the top of a box the chat bar would cover */
 .snx-box.snx-label-top .snx-box-label { bottom: auto; top: 5px; }
+
+/* ── REPLAY-001: live replays ─────────────────────────────── */
+.snx-live-replay-opt {
+  display: flex; align-items: center; gap: 8px; margin: 8px 0 2px;
+  color: #cfe9f7; font-size: 14px; cursor: pointer; user-select: none;
+}
+.snx-live-replay-opt input { width: 18px; height: 18px; accent-color: #00aeef; }
+.snx-live-rec {
+  position: absolute; top: 10px; right: 10px; z-index: 30;
+  background: rgba(200,0,30,0.85); color: #fff; font: 700 11px/1 system-ui, sans-serif;
+  padding: 5px 8px; border-radius: 6px; letter-spacing: .5px; pointer-events: none;
+  animation: snxRecBlink 1.6s ease-in-out infinite;
+}
+@keyframes snxRecBlink { 50% { opacity: .55; } }
+.snx-replay-panel {
+  width: 100%; max-width: 420px; margin: 14px auto 6px; display: flex; flex-direction: column; gap: 10px;
+}
+.snx-replay-msg { color: #cfe9f7; font-size: 14px; text-align: center; }
+.snx-replay-video { width: 100%; max-height: 40vh; border-radius: 10px; background: #000; }
+.snx-replay-caption {
+  width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 10px;
+  background: rgba(255,255,255,0.06); border: 1px solid rgba(0,174,239,0.25); color: #fff; font-size: 14px; outline: none;
+}
+.snx-replay-btns { display: flex; gap: 10px; }
+.snx-replay-btns button {
+  flex: 1; padding: 11px; border-radius: 10px; border: 0; font-weight: 700; font-size: 14px; cursor: pointer;
+}
+.snx-replay-post { background: #00aeef; color: #001018; }
+.snx-replay-skip { background: rgba(255,255,255,0.1); color: #fff; }
+.snx-replay-btns button:disabled { opacity: .5; cursor: default; }

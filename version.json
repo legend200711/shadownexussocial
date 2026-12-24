@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-MUX-001",
-  "swVersion": "v127",
+  "buildId": "SNS-2026-REPLAY-001",
+  "swVersion": "v128",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-MUX-001: New videos in posts, stories and messages upload to Mux, which streams them smoothly (quality follows the viewer's connection) and adds thumbnails. If Mux is not set up or fails, videos upload to R2 as before. Old videos are unchanged."
+  "note": "SNS-2026-REPLAY-001: Live replays. Hosts can turn on 'Save replay' before going live; LiveKit records the live (host and guest boxes) into R2, and when the live ends the host can post the replay to the feed or skip it (skip deletes it). Off unless the worker has an R2 storage key."
 }
