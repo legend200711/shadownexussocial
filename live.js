@@ -342,11 +342,11 @@ async function _cleanupOwnOldRooms(userId, db) {
    connection; liveRooms/{roomId}/guests says who is in which slot. Viewers
    (and guests on stage, who are viewers too) draw a box per guest, and go
    back to the single host video when the last guest leaves. */
-const _vg = { roomId: null, myUid: null, slots: {}, streams: [null, null, null, null], slotMids: null, boxMode: false };
+const _vg = { roomId: null, myUid: null, slots: {}, streams: [null, null, null, null], slotMids: null, boxMode: false, lk: {} };
 
 function _vgStart(roomId, db, myUid) {
   _vg.roomId = roomId; _vg.myUid = myUid || null; _vg.slots = {};
-  _vg.streams = [null, null, null, null]; _vg.slotMids = null; _vg.boxMode = false;
+  _vg.streams = [null, null, null, null]; _vg.slotMids = null; _vg.boxMode = false; _vg.lk = {};
   if (!db || !roomId) return;
   const gRef = ref(db, 'liveRooms/' + roomId + '/guests');
   const unsub = onValue(gRef, snap => {
@@ -405,8 +405,8 @@ function _vgRender() {
     if (!_boxState.has(g.uid)) window.snxBoxManager.addGuest(g.uid, g.name || 'Guest', g.avatar || '');
     const box = _boxState.get(g.uid);
     if (!box) return;
-    const ms = _vg.streams[slot];
-    const v = ms && ms.getVideoTracks()[0];
+    const ms = _vg.streams[slot] || _vg.lk[g.uid] || null;   // P2P slot, or LiveKit (LIVEKIT-001)
+    const v = ms && ms.getVideoTracks().find(t => t.readyState !== 'ended');
     const flowing = v && !v.muted && v.readyState === 'live';
     if (g.state === 'reconnecting') {
       _setBxState(g.uid, 'reconnecting');
@@ -515,60 +515,104 @@ function _sfuAvailable() {
   return typeof window.snxSfu === 'object' && window.snxSfu !== null;
 }
 
-/**
- * Build the SFU callback object for host-stage participant tracking.
- * Wires SFU track events → snxBoxManager box state (LIVE only on real media).
- */
-function _buildHostSfuCallbacks(hostUid) {
+/* ── [LIVEKIT-001] LiveKit media ───────────────────────────────────────────
+   Host, accepted guests and viewers send and receive video through LiveKit
+   when the worker hands out LiveKit passes. Firebase still holds the room,
+   the guest slots (liveRooms/{room}/guests), requests, the viewer list, chat
+   and likes. Anyone whose LiveKit connection can't be made falls back to the
+   direct (P2P) connection with the host, which stays on for them. */
+const _LK_HOST_WAIT_MS   = 10000;   // viewer / guest: host video must arrive by then, else P2P
+const _LK_GUEST_JOIN_MS  = 45000;   // host: a guest must join (LiveKit or P2P) by then
+const _LK_HOST_RETRIES   = 5;
+let   _hostLkRetries     = 0;
+
+function _sfuOnLiveKit() {
+  return !!(window.snxSfu && window.snxSfu.providerType === 'livekit');
+}
+
+// Viewer / guest stage: a guest's LiveKit stream feeds the normal guest boxes.
+function _vgLkSet(uid, stream) {
+  if (!uid || !stream) return;
+  _vg.lk[uid] = stream;
+  stream.getTracks().forEach(t => {
+    if (t._snxVg) return;
+    t._snxVg = true;
+    t.addEventListener('unmute', () => _vgRender());
+    t.addEventListener('mute',   () => _vgRender());
+    t.addEventListener('ended',  () => _vgRender());
+  });
+  _vgRender();
+}
+function _vgLkDrop(uid) {
+  if (!_vg.lk[uid]) return;
+  delete _vg.lk[uid];
+  _vgRender();
+}
+
+function _buildHostSfuCallbacks(hostUid, roomId) {
+  const lkPeer = uid => { const p = _guestPeers.get(uid); return p && p.lk ? p : null; };
   return {
     onConnected(uid) {
       _log('[SFU] host connected to room as: ' + uid);
     },
     onDisconnected() {
       _log('[SFU] host disconnected from room');
+      _hostLkLost(hostUid, roomId);
     },
     onConnectionStateChange(state) {
       _log('[SFU] connection state: ' + state);
     },
-    onParticipantJoined(uid, name) {
-      // A guest joined the SFU room — add their box in CONNECTING state.
-      // Box becomes LIVE only after onTrackSubscribed fires.
-      if (uid === hostUid) return; // skip self
-      _log('[SFU] participant joined: ' + uid + ' (' + name + ')');
-      window.snxBoxManager.addGuest(uid, name || uid, '');
+    onParticipantJoined(uid) {
+      if (uid === hostUid || _hostSlotOf(uid) < 0) return;   // only accepted guests
+      const peer = lkPeer(uid);
+      if (!peer) return;
+      _log('[SFU] guest joined on LiveKit: ' + uid);
+      peer.lkSeen = true;
+      if (peer.connectTimer) { clearTimeout(peer.connectTimer); peer.connectTimer = null; }
+      if (peer.graceTimer)   { clearTimeout(peer.graceTimer);   peer.graceTimer = null; }
+      if (!_boxState.has(uid)) window.snxBoxManager.addGuest(uid, peer.name || 'Guest', peer.avatar || '');
     },
     onParticipantLeft(uid) {
-      if (uid === hostUid) return;
-      _log('[SFU] participant left: ' + uid);
-      window.snxBoxManager.removeGuest(uid);
+      const peer = lkPeer(uid);
+      if (!peer || peer.graceTimer) return;
+      // LiveKit already tried to reconnect them; keep the slot a little longer.
+      _log('[SFU] guest left LiveKit: ' + uid);
+      window.snxBoxManager.setGuestState(uid, 'reconnecting');
+      _hostSetGuestSlotState(uid, 'reconnecting');
+      peer.graceTimer = setTimeout(() => {
+        peer.graceTimer = null;
+        if (_guestPeers.get(uid) === peer) {
+          window.snxBoxManager.setGuestState(uid, 'disconnected');
+          _hostCleanupGuest(uid, roomId, _db(), 'removed');
+        }
+      }, _GUEST_RECONNECT_GRACE_MS);
     },
     onTrackSubscribed(uid, stream) {
-      // Real media arrived — transition box from CONNECTING → LIVE.
-      _log('[SFU] track subscribed: ' + uid + ' tracks=' + stream.getTracks().length);
+      const peer = lkPeer(uid);
+      const slot = _hostSlotOf(uid);
+      if (!peer || slot < 0) return;
+      _log('[SFU] guest video: ' + uid + ' tracks=' + stream.getTracks().length);
+      peer.lkSeen = true;
+      if (peer.connectTimer) { clearTimeout(peer.connectTimer); peer.connectTimer = null; }
+      if (peer.graceTimer)   { clearTimeout(peer.graceTimer);   peer.graceTimer = null; }
+      _hostSlots[slot].stream = stream;
+      _hostForwardSlot(slot);              // viewers on the direct connection see them too
+      if (!_boxState.has(uid)) window.snxBoxManager.addGuest(uid, peer.name || 'Guest', peer.avatar || '');
       window.snxBoxManager.setGuestStream(uid, stream);
+      _setBoxMedia(uid, _hostSlots[slot].mic, _hostSlots[slot].cam);
+      _hostSetGuestSlotState(uid, 'live');
     },
-    onTrackUnsubscribed(uid) {
-      _log('[SFU] track unsubscribed: ' + uid);
-      window.snxBoxManager.setGuestState(uid, 'disconnected');
-    },
+    onTrackUnsubscribed() {},
     onTrackMuteChanged(uid, kind, muted) {
-      if (kind === 'video') {
-        const box = _boxState.get(uid);
-        if (box) {
-          const co = box.el.querySelector('.snx-box-cam-off');
-          if (co) co.classList.toggle('show', muted);
-        }
-      }
+      if (kind !== 'video') return;
+      const box = _boxState.get(uid);
+      const co = box && box.el.querySelector('.snx-box-cam-off');
+      if (co) co.classList.toggle('show', muted);
     },
     onActiveSpeakersChanged(uids) {
       _boxState.forEach((box, bUid) => {
-        box.el.classList.toggle('snx-box-speaking', uids.includes(bUid));
+        box.el.classList.toggle('snx-box-speaking', uids.includes(bUid === '_host_' ? hostUid : bUid));
       });
-      // Also apply to host box (host uid is host speaking when they're in the list)
-      const hostBox = _boxState.get('_host_');
-      if (hostBox) {
-        hostBox.el.classList.toggle('snx-box-speaking', uids.includes(hostUid));
-      }
     },
     onError(err) {
       console.error('[SFU] error:', err);
@@ -576,226 +620,222 @@ function _buildHostSfuCallbacks(hostUid) {
   };
 }
 
-/**
- * Build the SFU callback object for the viewer screen.
- *
- * This handles MULTIPLE publishers (host + guests).  The first publisher's
- * stream is attached to the solo viewer video (which hides the loader and
- * starts playback).  When additional publishers join (guests), we add them
- * into the box grid via snxBoxManager so the viewer sees HOST + GUEST(s).
- *
- * Layout transitions:
- *   1 publisher  → solo video element (snxLiveViewerVideo)
- *   2+ publishers → box grid (host box + guest box(es)) via snxBoxManager
- *
- * The viewer never publishes camera/mic.
- */
-function _buildViewerSfuCallbacks(roomId) {
-  // Track the first UID whose stream was attached to the solo video.
-  // When a second participant arrives we must switch to box-grid mode.
-  let _soloUid = null;
+// Host: connect to LiveKit and send the camera. Throws on failure.
+async function _hostLkConnect(hostUid, roomId, stream) {
+  const { token, url: sfuUrl } = await window.snxSfu.fetchToken(roomId, hostUid, /* canPublish */ true);
+  await window.snxSfu.connect({
+    sfuUrl, token, roomName: roomId, uid: hostUid, role: 'host',
+    callbacks: _buildHostSfuCallbacks(hostUid, roomId),
+  });
+  if (_S.hostRoomId !== roomId || _S.hostEnded) {     // live ended meanwhile
+    try { window.snxSfu.disconnect(); } catch (_) {}
+    throw new Error('live ended');
+  }
+  await window.snxSfu.publishLocalStream(stream);
+  window.snxSfu.setCamMuted(!_S.hostCamOn);
+  window.snxSfu.setMicMuted(!_S.hostMicOn);
+  _S.hostSfuToken = token;
+  _S.hostSfuUrl   = sfuUrl;
+}
 
-  function _attachSoloVideo(stream) {
+// Host: the LiveKit connection dropped for good (LiveKit's own reconnect
+// gave up). Try again a few times; viewers on LiveKit switch to the direct
+// connection meanwhile if the host's video stops for too long.
+async function _hostLkLost(hostUid, roomId) {
+  if (_S.hostRoomId !== roomId || _S.hostEnded || !_S.hostStream) return;
+  if (_hostLkRetries >= _LK_HOST_RETRIES) {
+    console.warn('[SFU] host: LiveKit unavailable — new guests use the direct connection');
+    _S.hostSfuToken = null; _S.hostSfuUrl = null;
+    return;
+  }
+  _hostLkRetries++;
+  await new Promise(r => setTimeout(r, 2000 * _hostLkRetries));
+  if (_S.hostRoomId !== roomId || _S.hostEnded || !_S.hostStream) return;
+  try {
+    await _hostLkConnect(hostUid, roomId, _S.hostStream);
+    _hostLkRetries = 0;
+    _log('[SFU] host reconnected to LiveKit');
+  } catch (e) {
+    console.warn('[SFU] host LiveKit reconnect failed:', e && e.message);
+    try { window.snxSfu.disconnect(); } catch (_) {}
+    _hostLkLost(hostUid, roomId);
+  }
+}
+
+/**
+ * Host: a guest accepted while the host is on LiveKit. The guest sends their
+ * camera to LiveKit; guestSignaling/{room}/{guest} still carries leave,
+ * mic/camera state and the host's removed/ended signal. If the guest can't
+ * use LiveKit they write { p2p } there and get the direct connection.
+ */
+async function _hostStartGuestLk(guestUid, req, roomId, db) {
+  const prev = _guestPeers.get(guestUid);
+  if (prev) _hostClosePeerOnly(prev);
+  const sigRef = ref(db, 'guestSignaling/' + roomId + '/' + guestUid);
+  const peer = {
+    pc: null, lk: true, lkSeen: false, sigUnsub: null, connectTimer: null, graceTimer: null,
+    name: req.name, avatar: req.avatar, rejoins: 0, answered: false,
+  };
+  _guestPeers.set(guestUid, peer);
+  const current = () => _guestPeers.get(guestUid) === peer;
+
+  peer.connectTimer = setTimeout(() => {
+    peer.connectTimer = null;
+    if (current() && !peer.lkSeen) {
+      console.warn('[SNX-GUESTBOX] guest never joined — releasing:', guestUid);
+      window.snxBoxManager.setGuestState(guestUid, 'failed');
+      _hostCleanupGuest(guestUid, roomId, db, 'failed');
+    }
+  }, _LK_GUEST_JOIN_MS);
+
+  // Start from a clean branch (an old "left" must not end the new session).
+  try { await set(sigRef, { lk: true, at: Date.now() }); } catch (e) {
+    console.warn('[SNX-GUESTBOX] could not reset guest signaling:', e && e.message);
+  }
+  if (!current()) return;
+  let seenBranch = false;
+  peer.sigUnsub = onValue(sigRef, snap => {
+    if (!current()) return;
+    if (!snap.exists()) {
+      if (seenBranch) { console.log('[SNX-GUESTBOX] guest left (branch removed):', guestUid); _hostCleanupGuest(guestUid, roomId, db, null); }
+      return;
+    }
+    seenBranch = true;
+    const d = snap.val() || {};
+    if (d.left) {
+      console.log('[SNX-GUESTBOX] guest left the stage:', guestUid);
+      _hostCleanupGuest(guestUid, roomId, db, null);
+      return;
+    }
+    if (d.media && typeof d.media === 'object') _hostSetGuestMedia(guestUid, d.media.mic, d.media.cam);
+    if (d.p2p && !peer.lkSeen) {
+      console.log('[SNX-GUESTBOX] guest can\'t use LiveKit — direct connection:', guestUid);
+      _hostStartGuestPeer(guestUid, req, roomId, db);
+    }
+  }, err => console.warn('[SNX-GUESTBOX] guest signaling listener failed:', guestUid, err && err.message));
+}
+
+/**
+ * Viewer: LiveKit callbacks. The host's video goes to the single viewer
+ * video (or the host box while guests are on); guests go into the normal
+ * guest boxes, which liveRooms/{room}/guests drives (_vgRender).
+ * onHostVideo is called the first time the host's video arrives.
+ */
+function _buildViewerSfuCallbacks(roomId, hostUid, onHostVideo, onLost) {
+  function _attachHost(stream) {
+    if (_vg.boxMode && _boxState.has('_host_')) {
+      const hb = _boxState.get('_host_');
+      if (hb.videoEl.srcObject !== stream) {
+        hb.videoEl.srcObject = stream;
+        hb.videoEl.muted = false;
+        hb.videoEl.play().catch(() => {});
+      }
+      _setBxState('_host_', 'ready');
+      return;
+    }
     const video = _el('snxLiveViewerVideo');
     if (!video) return;
-    video.srcObject = stream;
+    if (video.srcObject !== stream) video.srcObject = stream;
     const p = video.play();
-    if (p) {
-      p.then(() => {
-        _clearViewerTimeout();
-        _setViewerStatus('playing');
-      }).catch(() => _setViewerStatus('tap-to-play'));
-    }
+    if (p) p.then(() => { _clearViewerTimeout(); _setViewerStatus('playing'); })
+            .catch(() => _setViewerStatus('tap-to-play'));
   }
-
-  function _ensureViewerBoxGrid(hostUid, hostStream) {
-    // Lazily build the box grid on the viewer stage when guests appear.
-    // Only call this once — guard with _boxState.
-    if (_boxState.has('_host_')) return;  // already built
-
-    // Hide solo video; box grid will cover it
-    const viewerVid = _el('snxLiveViewerVideo');
-    if (viewerVid) viewerVid.style.display = 'none';
-
-    // Build host box using the stream we already have
-    _ensureBoxGrid();
-    const hostBox = _buildBox('_host_', 'HOST', 'host');
-    const grid = document.querySelector('.snx-live-boxes');
-    if (grid) grid.appendChild(hostBox.el);
-    _boxState.set('_host_', hostBox);
-    if (hostStream) {
-      hostBox.videoEl.srcObject = hostStream;
-      hostBox.videoEl.muted = false;
-      hostBox.videoEl.play().catch(() => {});
-      _setBxState('_host_', 'ready');
-    }
-    _recalcLayout();
-  }
-
   return {
     onConnected(uid) {
       _log('[SFU] viewer connected: ' + uid);
       _setViewerStatus('connected');
-      _clearViewerTimeout();
     },
     onDisconnected() {
       _log('[SFU] viewer disconnected');
+      if (onLost) onLost('disconnected');
     },
     onConnectionStateChange(state) {
       _log('[SFU] viewer connection state: ' + state);
       if (state === 'reconnecting') _setViewerStatus('connecting');
-      if (state === 'connected')    _setViewerStatus('connected');
-      if (state === 'removed')      _setViewerStatus('ended');
-      if (state === 'ended')        _setViewerStatus('ended');
     },
-    onParticipantJoined(uid, name) {
-      _log('[SFU] viewer sees participant: ' + uid);
-      // If we are already in box-grid mode (2+ participants), add a guest box.
-      if (_boxState.size > 0 && uid !== _soloUid) {
-        window.snxBoxManager.addGuest(uid, name || uid, '');
-      }
-    },
+    onParticipantJoined() {},
     onParticipantLeft(uid) {
-      _log('[SFU] viewer: participant left: ' + uid);
-      if (uid === _soloUid) {
-        // Host left — clear solo video
-        const video = _el('snxLiveViewerVideo');
-        if (video) { video.srcObject = null; video.style.display = ''; }
-        _soloUid = null;
-        _setViewerStatus('ended');
-      } else if (_boxState.has(uid)) {
-        window.snxBoxManager.removeGuest(uid);
-        // If only the host box remains, collapse back to solo video
-        if (_boxState.size === 1 && _boxState.has('_host_')) {
-          const hostBox = _boxState.get('_host_');
-          const hostStream = hostBox ? hostBox.videoEl.srcObject : null;
-          // Remove the box grid and go back to solo video
-          _boxState.forEach(b => { if (b.el && b.el.parentNode) b.el.parentNode.removeChild(b.el); });
-          _boxState.clear();
-          const viewerVid = _el('snxLiveViewerVideo');
-          if (viewerVid && hostStream) {
-            viewerVid.srcObject = hostStream;
-            viewerVid.style.display = '';
-            viewerVid.play().catch(() => {});
-          }
-          const stage = _getStage();
-          if (stage) { delete stage.dataset.boxes; delete stage.dataset.layout; }
-        }
-      }
+      if (uid === hostUid) { if (onLost) onLost('host-left'); return; }
+      _vgLkDrop(uid);
     },
     onTrackSubscribed(uid, stream) {
-      _log('[SFU] viewer track subscribed from: ' + uid + ' tracks=' + stream.getTracks().length);
-
-      if (!_soloUid) {
-        // ── First publisher (host) — attach to solo video ──
-        _soloUid = uid;
-        _attachSoloVideo(stream);
-
-      } else if (uid === _soloUid) {
-        // ── Same publisher, stream updated (new track added) ──
-        if (_boxState.has('_host_')) {
-          // In box-grid mode: update host box stream
-          const hostBox = _boxState.get('_host_');
-          if (hostBox) {
-            hostBox.videoEl.srcObject = stream;
-            hostBox.videoEl.play().catch(() => {});
-            _setBxState('_host_', 'ready');
-          }
-        } else {
-          // Still solo mode: update solo video
-          _attachSoloVideo(stream);
-        }
-
+      if (_S.viewRoomId !== roomId) return;
+      if (uid === hostUid) {
+        _attachHost(stream);
+        if (onHostVideo) onHostVideo();
       } else {
-        // ── Second+ publisher (guest joined) ──
-        // Transition from solo to box grid if not already in grid mode.
-        if (!_boxState.has('_host_')) {
-          // Grab the existing solo video stream for the host box
-          const soloVideo = _el('snxLiveViewerVideo');
-          const existingHostStream = soloVideo ? soloVideo.srcObject : null;
-          _ensureViewerBoxGrid(_soloUid, existingHostStream);
-        }
-        // Add or update guest box
-        if (!_boxState.has(uid)) {
-          window.snxBoxManager.addGuest(uid, uid, '');
-        }
-        window.snxBoxManager.setGuestStream(uid, stream);
+        _vgLkSet(uid, stream);
       }
     },
-    onTrackUnsubscribed(uid) {
-      _log('[SFU] viewer track unsubscribed: ' + uid);
-      if (uid === _soloUid && !_boxState.has('_host_')) {
-        // Solo host stream lost
-        const video = _el('snxLiveViewerVideo');
-        if (video) video.srcObject = null;
-      } else if (_boxState.has(uid)) {
-        window.snxBoxManager.setGuestState(uid, 'disconnected');
-      }
-    },
-    onTrackMuteChanged() {},
+    onTrackUnsubscribed() {},
+    onTrackMuteChanged() { _vgRender(); },
     onActiveSpeakersChanged(uids) {
-      // Apply speaking indicator to boxes if in grid mode
       _boxState.forEach((box, bUid) => {
-        const mappedUid = (bUid === '_host_') ? _soloUid : bUid;
-        box.el.classList.toggle('snx-box-speaking', uids.includes(mappedUid));
+        box.el.classList.toggle('snx-box-speaking', uids.includes(bUid === '_host_' ? hostUid : bUid));
       });
     },
     onError(err) {
       console.error('[SFU] viewer error:', err);
-      _setViewerStatus('failed');
     },
   };
 }
 
 /**
- * Build the SFU callback object for a guest who has been accepted.
- * Drives the guest-side two-box stage (HOST + YOU).
+ * Guest on stage: LiveKit callbacks. The host goes to the host box, other
+ * guests to their boxes (_vgRender). onHostVideo: first host video.
  */
-function _buildGuestSfuCallbacks(roomId, localStream) {
+function _buildGuestSfuCallbacks(roomId, hostUid, onHostVideo) {
   return {
     onConnected(uid) {
       _log('[SFU] guest connected as: ' + uid);
     },
     onDisconnected() {
       _log('[SFU] guest SFU disconnected');
-      _guestLeaveStage(false);
+      if (_guestStageActive && !_guestLeaving) {
+        if (typeof toastNotification === 'function') toastNotification('📡 Connection to the stage was lost.');
+        _guestLeaveStage(false);
+      }
     },
     onConnectionStateChange(state) {
       _log('[SFU] guest connection state: ' + state);
-      if (state === 'reconnecting') {
-        // Update host box to show reconnecting state
-        const hostBox = _boxState.get('_host_');
-        if (hostBox) _setBxState('_host_', 'connecting');
-      }
+      const hostBox = _boxState.get('_host_');
+      if (hostBox && state === 'reconnecting') _setBxState('_host_', 'reconnecting');
+      if (hostBox && state === 'connected' && hostBox.videoEl.srcObject) _setBxState('_host_', 'ready');
     },
-    onParticipantJoined(uid, name) {
-      _log('[SFU] guest sees participant: ' + uid);
-    },
+    onParticipantJoined() {},
     onParticipantLeft(uid) {
-      _log('[SFU] guest: participant left: ' + uid);
+      if (uid !== hostUid) _vgLkDrop(uid);
     },
     onTrackSubscribed(uid, stream) {
-      // Host's stream arrived — update the host box.
-      _log('[SFU] guest received host track — uid:', uid);
+      if (uid !== hostUid) { _vgLkSet(uid, stream); return; }
+      _guestStageHostStream = stream;
       const hostBox = _boxState.get('_host_');
       if (hostBox) {
-        hostBox.videoEl.srcObject = stream;
-        hostBox.videoEl.muted = false;
-        hostBox.videoEl.play().catch(() => {});
+        if (hostBox.videoEl.srcObject !== stream) {
+          hostBox.videoEl.srcObject = stream;
+          hostBox.videoEl.muted = false;
+          hostBox.videoEl.play().catch(() => {});
+        }
         _setBxState('_host_', 'ready');
       }
+      if (onHostVideo) onHostVideo();
     },
     onTrackUnsubscribed() {},
-    onTrackMuteChanged() {},
+    onTrackMuteChanged() { _vgRender(); },
     onActiveSpeakersChanged(uids) {
-      const hostBox = _boxState.get('_host_');
-      if (hostBox) hostBox.el.classList.toggle('snx-box-speaking', uids.length > 0);
+      _boxState.forEach((box, bUid) => {
+        const u = bUid === '_host_' ? hostUid : (bUid === '_you_' ? _guestViewerUid : bUid);
+        box.el.classList.toggle('snx-box-speaking', uids.includes(u));
+      });
     },
     onError(err) {
       console.error('[SFU] guest error:', err);
     },
   };
 }
+
+
+
 
 /* ══════════════════════════════════════════════════════════
    PUBLIC API
@@ -1084,30 +1124,23 @@ async function _startLive(user, localStream, title, facingMode, camOn, micOn) {
   if (_sfuAvailable()) {
     _log('[SFU] Host: connecting — provider: ' + window.snxSfu.providerType + ' roomId: ' + roomId);
     console.log('[SNX LIVE] Media provider:', window.snxSfu.providerType);
-    try {
-      await window.snxSfu.ensureRoom(roomId);
-      const ud2 = _userData();
-      const { token, url: sfuUrl } = await window.snxSfu.fetchToken(
-        roomId, user.uid, /* canPublish */ true
-      );
-      _S.hostSfuToken = token;
-      _S.hostSfuUrl   = sfuUrl;
-      await window.snxSfu.connect({
-        sfuUrl,
-        token,
-        roomName:  roomId,
-        uid:       user.uid,
-        role:      'host',
-        callbacks: _buildHostSfuCallbacks(user.uid),
-      });
-      await window.snxSfu.publishLocalStream(localStream);
-      _log('[SFU] Host connected and publishing');
-    } catch (sfuErr) {
-      console.error('[SFU] Host connect failed — falling back to P2P:', sfuErr.message);
-      window.snxSfu.disconnect();
-      _S.hostSfuToken = null;
-      _S.hostSfuUrl   = null;
-    }
+    // LIVEKIT-001: not awaited — the direct connection below starts at once
+    // and serves viewers until (or unless) LiveKit is up.
+    (async () => {
+      try {
+        await window.snxSfu.ensureRoom(roomId);
+        _hostLkRetries = 0;
+        await _hostLkConnect(user.uid, roomId, localStream);
+        _log('[SFU] Host connected and publishing');
+      } catch (sfuErr) {
+        console.error('[SFU] Host connect failed — falling back to P2P:', sfuErr.message);
+        if (_S.hostRoomId === roomId) {
+          try { window.snxSfu.disconnect(); } catch (_) {}
+          _S.hostSfuToken = null;
+          _S.hostSfuUrl   = null;
+        }
+      }
+    })();
   }
 
   // ── P2P path — direct RTCPeerConnection to each viewer ───────────────────
@@ -1886,6 +1919,7 @@ async function _openViewerScreen(roomId) {
   // can let each viewer write only their own presence/signaling entry.
   const sessId = (user && user.uid ? user.uid + '_' : '') + _uid();
   _S.viewRoomId = roomId;
+  _S.viewHostId = room.hostId || null;     // LIVEKIT-001
   _vgStart(roomId, db, user && user.uid);   // GUESTBOX-001: guest boxes for viewers
   _S.viewSessId = sessId;
   _S.viewUnsubs = [];
@@ -1926,24 +1960,58 @@ async function _openViewerScreen(roomId) {
       const { token, url: sfuUrl } = await window.snxSfu.fetchToken(
         roomId, user.uid, /* canPublish */ false
       );
+      if (viewerClosed || _S.viewSessId !== sessId) throw new Error('viewer closed');
       _S.viewSfuToken = token;
+      // LIVEKIT-001: no host video on LiveKit in time (host not on LiveKit, or
+      // the connection broke) → switch this viewer to the direct connection.
+      let hostVideo = false, waitTimer = null, lostTimer = null;
+      const fallBack = (why) => {
+        if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
+        if (lostTimer) { clearTimeout(lostTimer); lostTimer = null; }
+        if (viewerClosed || _S.viewSessId !== sessId || !_S.viewSfuToken) return;
+        console.warn('[SFU] viewer → direct connection (' + why + ')');
+        try { window.snxSfu.disconnect(); } catch (_) {}
+        _S.viewSfuToken = null;
+        _vg.lk = {}; _vgRender();
+        set(ref(db, 'liveSignaling/' + roomId + '/' + sessId + '/viewerReady'), true)
+          .catch(e => console.warn('[SFU] viewerReady write failed:', e && e.message));
+      };
+      const onLost = (why) => {
+        if (why === 'disconnected') return fallBack(why);
+        // host left LiveKit: they may come back; wait a little first
+        if (!lostTimer) lostTimer = setTimeout(() => { lostTimer = null; fallBack(why); }, 15000);
+      };
+      const onHostVideo = () => {
+        hostVideo = true;
+        if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
+        if (lostTimer) { clearTimeout(lostTimer); lostTimer = null; }
+      };
+      _S.viewUnsubs.push(() => { if (waitTimer) clearTimeout(waitTimer); if (lostTimer) clearTimeout(lostTimer); waitTimer = lostTimer = null; });
       await window.snxSfu.connect({
         sfuUrl,
         token,
         roomName:  roomId,
         uid:       user.uid,
         role:      'viewer',
-        callbacks: _buildViewerSfuCallbacks(roomId),
+        callbacks: _buildViewerSfuCallbacks(roomId, _S.viewHostId, onHostVideo, onLost),
       });
+      if (viewerClosed || _S.viewSessId !== sessId) {
+        if (_S.viewSessId === sessId) { try { window.snxSfu.disconnect(); } catch (_) {} }   // not a newer viewer's connection
+        throw new Error('viewer closed');
+      }
+      if (!hostVideo) waitTimer = setTimeout(() => { waitTimer = null; if (!hostVideo) fallBack('no host video'); }, _LK_HOST_WAIT_MS);
       _log('[SFU] Viewer connected — room: ' + roomId);
       // SFU handles track delivery; no P2P signaling needed for this viewer.
       // We still run presence + chat below (Firebase metadata only).
     } catch (sfuErr) {
       console.error('[SFU] Viewer connect failed — falling back to P2P:', sfuErr.message);
-      if (_sfuAvailable()) window.snxSfu.disconnect();
-      _S.viewSfuToken = null;
+      if (_S.viewSessId === sessId) {
+        if (_sfuAvailable()) window.snxSfu.disconnect();
+        _S.viewSfuToken = null;
+      }
       // Fall through to P2P path
     }
+    if (viewerClosed || _S.viewSessId !== sessId) return;   // LIVEKIT-001: closed while connecting
   }
 
   // ── P2P fallback path — signal host that viewer is ready ─────────────────
@@ -3705,9 +3773,9 @@ async function _hostAcceptGuest(guestUid, req, roomId, db) {
   // ── SFU path: guest connects directly to the media server ───────────────
   // The worker only gives the guest a publishing token because their uid is
   // in liveRooms/{roomId}/guests (written by _hostHandleAccept).
-  if (_sfuAvailable() && _S.hostSfuToken) {
-    console.log('[SFU] hostAcceptGuest — SFU active; adding box, skipping P2P offer for:', guestUid);
-    _guestPeers.set(guestUid, { pc: null, sigUnsub: null, connectTimer: null, graceTimer: null, name: req.name, avatar: req.avatar, rejoins: 0 });
+  if (_sfuAvailable() && _S.hostSfuToken && _sfuOnLiveKit()) {
+    console.log('[SFU] hostAcceptGuest — guest joins on LiveKit:', guestUid);
+    _hostStartGuestLk(guestUid, req, roomId, db);   // LIVEKIT-001
     return;
   }
 
@@ -3940,6 +4008,11 @@ function _hostCleanupGuest(guestUid, roomId, db, signal) {
   if (!peer && slot < 0) return;
   _guestPeers.delete(guestUid);
   _hostClosePeerOnly(peer);
+  // LIVEKIT-001: removed / failed guests are also taken off LiveKit (server-side)
+  const _sigLk = (signal === undefined) ? 'removed' : signal;
+  if (peer && peer.lk && (_sigLk === 'removed' || _sigLk === 'failed') && window.snxSfu && window.snxSfu.isConnected) {
+    try { Promise.resolve(window.snxSfu.removeGuest(guestUid)).catch(() => {}); } catch (_) {}
+  }
 
   if (slot >= 0) {
     _hostSlots[slot] = null;
@@ -4079,6 +4152,7 @@ async function _guestJoinAsViewer(roomId, db, btn) {
       if (_S.viewSfuToken) {
         try { window.snxSfu.disconnect(); } catch (_) {}
         _S.viewSfuToken = null;
+        _vg.lk = {};
       }
 
       // ── Open the guest stage UI BEFORE connecting to SFU ──
@@ -4087,15 +4161,23 @@ async function _guestJoinAsViewer(roomId, db, btn) {
       if (typeof toastNotification === 'function') toastNotification('🎙 You are now LIVE!');
       _openGuestStageView(roomId, db, guestStream);
 
+      // LIVEKIT-001: the host's video must arrive on LiveKit, else the guest
+      // switches to the direct connection (the host may not be on LiveKit).
+      let _hostSeen = null;
+      const hostVideo = new Promise(res => { _hostSeen = res; });
       await window.snxSfu.connect({
         sfuUrl,
         token,
         roomName:  roomId,
         uid:       user.uid,
         role:      'guest',
-        callbacks: _buildGuestSfuCallbacks(roomId, guestStream),
+        callbacks: _buildGuestSfuCallbacks(roomId, _S.viewHostId, () => _hostSeen && _hostSeen(true)),
       });
       await window.snxSfu.publishLocalStream(guestStream);
+      const gotHost = await Promise.race([hostVideo, new Promise(r => setTimeout(() => r(false), _LK_HOST_WAIT_MS))]);
+      if (!gotHost) throw new Error('no host video on LiveKit');
+      if (_guestLeaving || !_guestStageActive) return;   // left while connecting
+      _guestPublishMedia();
       console.log('[SFU] Guest connected and publishing — roomId:', roomId);
 
       // ── Listen for hostEnded signal on guestSignaling ──
@@ -4106,6 +4188,9 @@ async function _guestJoinAsViewer(roomId, db, btn) {
     } catch (sfuErr) {
       console.error('[SFU] Guest connect failed — falling back to P2P:', sfuErr.message);
       try { window.snxSfu.disconnect(); } catch (_) {}
+      if (_guestLeaving) return;
+      // LIVEKIT-001: ask the host for the direct connection
+      try { await update(ref(db, 'guestSignaling/' + roomId + '/' + user.uid), { p2p: Date.now() }); } catch (_) {}
       // If the guest stage was already opened, clean it up before the P2P fallback
       // re-opens it with a fresh state.
       if (_guestStageActive) {

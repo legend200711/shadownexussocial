@@ -247,7 +247,11 @@ async function handleSnxLiveToken(request, env, cors, sec) {
 
   const secret = env.SNX_MEDIA_SERVER_SECRET;
   const mediaUrl = env.SNX_MEDIA_SERVER_URL;
-  if (!secret || !mediaUrl) {
+  // LIVEKIT-001: LiveKit Cloud carries live video when its keys are set and no
+  // self-hosted media server is configured. SNX_LIVE_PROVIDER = 'p2p' turns
+  // both off (the app then uses direct connections, as before).
+  const useLiveKit = !(secret && mediaUrl) && _lkConfigured(env);
+  if (env.SNX_LIVE_PROVIDER === 'p2p' || (!(secret && mediaUrl) && !useLiveKit)) {
     return new Response(JSON.stringify({ error: 'SNX media server not configured (set SNX_MEDIA_SERVER_SECRET and SNX_MEDIA_SERVER_URL)' }),
       { status: 503, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
   }
@@ -285,6 +289,34 @@ async function handleSnxLiveToken(request, env, cors, sec) {
   const role = canPublish ? actual : 'viewer';
 
   const now = Math.floor(Date.now() / 1000);
+
+  if (useLiveKit) {
+    // LIVEKIT-001: a LiveKit pass for this room only. Viewers can only watch and
+    // are hidden (other people don't get an event for every viewer); the host
+    // and accepted guests may send camera + microphone. A guest's pass is only
+    // good for joining within 10 minutes; removal is done on LiveKit by
+    // /snx-live/remove-guest, which ends the guest's session there.
+    const lkToken = await signLiveKitJwt(env.LIVEKIT_API_KEY, env.LIVEKIT_API_SECRET, {
+      iss:  env.LIVEKIT_API_KEY,
+      sub:  verifiedUid,
+      nbf:  now - 10,
+      iat:  now,
+      exp:  now + (role === 'guest' ? 10 * 60 : 6 * 3600),
+      metadata: JSON.stringify({ role }),
+      video: {
+        room:           roomName,
+        roomJoin:       true,
+        canSubscribe:   true,
+        canPublish:     role !== 'viewer',
+        canPublishData: false,
+        ...(role !== 'viewer' ? { canPublishSources: ['camera', 'microphone'] } : {}),
+        hidden:         role === 'viewer',
+      },
+    });
+    return new Response(JSON.stringify({ token: lkToken, url: env.LIVEKIT_URL, role, provider: 'livekit' }),
+      { status: 200, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
+  }
+
   const payload = {
     uid:    verifiedUid,
     roomId: roomName,
@@ -297,8 +329,56 @@ async function handleSnxLiveToken(request, env, cors, sec) {
 
   const token = await _signSnxToken(secret, payload);
 
-  return new Response(JSON.stringify({ token, url: mediaUrl, role }),
+  return new Response(JSON.stringify({ token, url: mediaUrl, role, provider: 'mediasoup' }),
     { status: 200, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
+}
+
+// ── GET /snx-live/status — public: which media service lives use, and whether
+// the LiveKit keys work (asks LiveKit for the room list). No secrets, no room
+// names or counts are returned.
+let _lkStatusCache = null;
+async function handleSnxLiveStatus(request, env, cors, sec) {
+  const H = mergeHeaders(cors, sec, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  if (request.method !== 'GET') return new Response(JSON.stringify({ error: 'Method not allowed' }), { status: 405, headers: H });
+  if (_lkStatusCache && Date.now() - _lkStatusCache.at < (_lkStatusCache.body.keyWorks ? 600e3 : 60e3)) {
+    return new Response(JSON.stringify(_lkStatusCache.body), { status: 200, headers: H });
+  }
+  const own = !!(env.SNX_MEDIA_SERVER_SECRET && env.SNX_MEDIA_SERVER_URL);
+  const lk  = _lkConfigured(env);
+  const body = {
+    provider: env.SNX_LIVE_PROVIDER === 'p2p' ? 'p2p' : own ? 'mediasoup' : lk ? 'livekit' : 'p2p',
+    livekitConfigured: lk,
+    livekitHost: lk ? String(env.LIVEKIT_URL).replace(/^wss?:\/\//, '').replace(/\/.*$/, '') : null,
+    keyWorks: false,
+  };
+  if (lk) {
+    try {
+      const r = await _lkRoomService(env, 'ListRooms', '', {});
+      body.keyWorks = r.ok;
+      if (!r.ok) body.keyError = 'LiveKit answered ' + r.status;
+    } catch (e) { body.keyError = 'LiveKit unreachable'; }
+  }
+  _lkStatusCache = { at: Date.now(), body };
+  return new Response(JSON.stringify(body), { status: 200, headers: H });
+}
+
+// ── LIVEKIT-001: LiveKit Cloud helpers ───────────────────────────────────────
+function _lkConfigured(env) {
+  return !!(env.LIVEKIT_API_KEY && env.LIVEKIT_API_SECRET && /^wss?:\/\//.test(env.LIVEKIT_URL || ''));
+}
+// Server-side LiveKit API (RoomService) with a short admin pass for one room.
+async function _lkRoomService(env, method, room, body) {
+  const now = Math.floor(Date.now() / 1000);
+  const jwt = await signLiveKitJwt(env.LIVEKIT_API_KEY, env.LIVEKIT_API_SECRET, {
+    iss: env.LIVEKIT_API_KEY, sub: 'snx-worker', nbf: now - 10, exp: now + 60,
+    video: room ? { room, roomAdmin: true } : { roomList: true },
+  });
+  const base = String(env.LIVEKIT_URL).replace(/^wss:/, 'https:').replace(/^ws:/, 'http:').replace(/\/+$/, '');
+  return fetch(base + '/twirp/livekit.RoomService/' + method, {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + jwt, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
 }
 
 // ── POST /snx-live/remove-guest ───────────────────────────────────────────────
@@ -335,11 +415,25 @@ async function handleSnxLiveRemoveGuest(request, env, cors, sec) {
       { status: 403, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
   }
 
+  if (guestUid === room.hostId) {
+    return new Response(JSON.stringify({ error: 'The host cannot remove themselves' }),
+      { status: 400, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
+  }
+
+  // LIVEKIT-001: end the guest's LiveKit session, so a removed guest can't keep
+  // sending video with a session that is already open. Not being in the room
+  // (already left) counts as removed.
+  let livekit = null;
+  if (_lkConfigured(env) && env.SNX_LIVE_PROVIDER !== 'p2p' && SNX_ROOM_NAME_RE.test(guestUid)) {
+    try {
+      const r = await _lkRoomService(env, 'RemoveParticipant', roomName, { room: roomName, identity: guestUid });
+      livekit = r.ok ? 'removed' : (r.status === 404 ? 'not-in-room' : 'error ' + r.status);
+    } catch (e) { livekit = 'error'; }
+  }
+
   // The media server is notified via HOST_REMOVE_GUEST WebSocket message, which is
-  // sent from the host's own browser connection.  This Worker endpoint is the HTTP
-  // fallback path for cases where the host needs server-side verification first.
-  // For now: return OK — the snxSfu.removeGuest() call in the browser drives the actual removal.
-  return new Response(JSON.stringify({ removed: true, guestUid }),
+  // sent from the host's own browser connection.
+  return new Response(JSON.stringify({ removed: true, guestUid, livekit }),
     { status: 200, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
 }
 
@@ -2883,6 +2977,7 @@ export default {
     // ── SNX Live endpoints (production — self-hosted mediasoup) ──
     if (url.pathname === '/snx-live/room')         return handleSnxLiveRoom(request, env, cors, sec);
     if (url.pathname === '/snx-live/token')        return handleSnxLiveToken(request, env, cors, sec);
+    if (url.pathname === '/snx-live/status')       return handleSnxLiveStatus(request, env, cors, sec);
     if (url.pathname === '/snx-live/remove-guest') return handleSnxLiveRemoveGuest(request, env, cors, sec);
     if (url.pathname === '/snx-live/turn')         return handleSnxLiveTurn(request, env, cors, sec);
 
