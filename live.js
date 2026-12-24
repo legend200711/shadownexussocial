@@ -1308,11 +1308,139 @@ function _cleanHostPeer(viewerId, db, roomId) {
   try { remove(ref(db, 'liveSignaling/' + roomId + '/' + viewerId)); } catch (_) {}
 }
 
+/* ══════════════════════════════════════════════════════════
+   VIEWER LIST (VIEWER-LIST-001)
+   Tap the 👁 count (host or viewer) to see who is watching now. Built from
+   livePresence/{room} (one entry per open viewer screen, readable by signed-in
+   members) and public profiles in Firestore users/{uid}. The count shows
+   people, not open screens: the same person on two devices counts once.
+════════════════════════════════════════════════════════════ */
+const _VL_MAX_ROWS = 100;
+const _vl = { pres: {}, open: false, countId: null, profiles: new Map(), loading: new Set() };
+
+function _vlUids(pres) {
+  const seen = new Map();   // uid → earliest joinedAt
+  for (const e of Object.values(pres || {})) {
+    if (!e || typeof e.uid !== 'string' || !e.uid) continue;
+    const at = Number(e.joinedAt) || 0;
+    if (!seen.has(e.uid) || at < seen.get(e.uid)) seen.set(e.uid, at);
+  }
+  return [...seen.entries()].sort((a, b) => a[1] - b[1]).map(x => x[0]);
+}
+
+function _vlCount(pres) { return _vlUids(pres).length; }
+
+// Called with every presence update of the open live screen.
+function _vlSet(pres, countId) {
+  _vl.pres = pres || {};
+  if (countId) _vl.countId = countId;
+  const el = _vl.countId && _el(_vl.countId);
+  if (el) el.textContent = '👁 ' + _vlCount(_vl.pres);
+  if (_vl.open) _vlRender();
+}
+
+function _vlReset() { _vl.pres = {}; _vl.open = false; _vl.countId = null; }
+
+// Make the count tappable. Safe to call more than once.
+function _vlBind(countId) {
+  _vl.countId = countId;
+  const el = _el(countId);
+  if (!el || el.dataset.vlBound) return;
+  el.dataset.vlBound = '1';
+  el.classList.add('snx-vl-trigger');
+  el.setAttribute('role', 'button');
+  el.setAttribute('tabindex', '0');
+  el.setAttribute('aria-label', 'See who is watching');
+  const open = (e) => { e.preventDefault(); e.stopPropagation(); _vlOpen(); };
+  el.addEventListener('click', open);
+  el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') open(e); });
+}
+
+async function _vlProfile(uid) {
+  if (_vl.profiles.has(uid) || _vl.loading.has(uid)) return;
+  const fs = window._snxFirestore;
+  if (!fs || !fs.getDoc || !fs.doc || !fs.db) return;
+  _vl.loading.add(uid);
+  try {
+    const snap = await fs.getDoc(fs.doc(fs.db, 'users', uid));
+    const d = snap && snap.exists() ? (snap.data() || {}) : {};
+    _vl.profiles.set(uid, d.deleted ? { name: 'Member', username: '', avatar: '' } : {
+      name:     String(d.displayName || d.name || d.username || 'Member').slice(0, 60),
+      username: String(d.username || '').slice(0, 40),
+      avatar:   String(d.profileImage || d.photoURL || d.avatar || ''),
+    });
+  } catch (_) {
+    _vl.profiles.set(uid, { name: 'Member', username: '', avatar: '' });
+  }
+  _vl.loading.delete(uid);
+  if (_vl.open) _vlRender();
+}
+
+function _vlOpen() {
+  const stage = _getStage();
+  if (!stage) return;
+  let sheet = _el('snxViewerListSheet');
+  if (!sheet) {
+    sheet = document.createElement('div');
+    sheet.id = 'snxViewerListSheet';
+    sheet.className = 'snx-vl-sheet';
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-label', 'Who is watching');
+    sheet.innerHTML =
+      '<div class="snx-vl-backdrop" data-vl-close="1"></div>' +
+      '<div class="snx-vl-panel">' +
+        '<div class="snx-vl-head"><span class="snx-vl-title" id="snxViewerListTitle">👁 Watching now</span>' +
+        '<button class="snx-vl-close" data-vl-close="1" aria-label="Close">✕</button></div>' +
+        '<div class="snx-vl-list" id="snxViewerListRows"></div>' +
+      '</div>';
+    sheet.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (e.target && e.target.dataset && e.target.dataset.vlClose) _vlClose();
+    });
+    stage.appendChild(sheet);
+  }
+  _vl.open = true;
+  sheet.classList.add('open');
+  _vlRender();
+}
+
+function _vlClose() {
+  _vl.open = false;
+  const sheet = _el('snxViewerListSheet');
+  if (sheet) sheet.classList.remove('open');
+}
+
+function _vlRender() {
+  const rows = _el('snxViewerListRows'), title = _el('snxViewerListTitle');
+  if (!rows) return;
+  const uids = _vlUids(_vl.pres);
+  const me = (_user() || {}).uid;
+  if (title) title.textContent = '👁 Watching now · ' + uids.length;
+  if (!uids.length) {
+    rows.innerHTML = '<div class="snx-vl-empty">No one is watching yet.</div>';
+    return;
+  }
+  const shown = uids.slice(0, _VL_MAX_ROWS);
+  rows.innerHTML = shown.map(uid => {
+    const p = _vl.profiles.get(uid);
+    if (!p) _vlProfile(uid);
+    const name = p ? p.name : 'Loading…';
+    const av = p && p.avatar && /^https:\/\//.test(p.avatar)
+      ? '<div class="snx-vl-av" style="background-image:url(' + _esc(p.avatar) + ')"></div>'
+      : '<div class="snx-vl-av">' + _esc((p ? p.name : '?').charAt(0).toUpperCase()) + '</div>';
+    return '<div class="snx-vl-row" data-uid="' + _esc(uid) + '">' + av +
+      '<div class="snx-vl-names"><div class="snx-vl-name">' + _esc(name) +
+      (uid === me ? ' <span class="snx-vl-you">you</span>' : '') + '</div>' +
+      (p && p.username ? '<div class="snx-vl-user">@' + _esc(p.username) + '</div>' : '') +
+      '</div></div>';
+  }).join('') + (uids.length > shown.length
+    ? '<div class="snx-vl-more">and ' + (uids.length - shown.length) + ' more</div>' : '');
+}
+
 function _refreshViewerCount(roomId, db) {
   get(ref(db, 'livePresence/' + roomId)).then(snap => {
-    const count = snap.exists() ? Object.keys(snap.val() || {}).length : 0;
-    const el = _el('snxLiveViewerCount');
-    if (el) el.textContent = '👁 ' + count;
+    const count = _vlCount(snap.exists() ? snap.val() : {});   // VIEWER-LIST-001: people, not screens
+    _vlSet(snap.exists() ? snap.val() : {}, 'snxLiveViewerCount');
     try { set(ref(db, 'liveRooms/' + roomId + '/viewerCount'), count); } catch (_) {}
   }).catch(() => {});
 }
@@ -1340,10 +1468,10 @@ function _openHostStage(user, roomId, title, hostName, localStream, db, camOn, m
   }, 1000);
 
   const presRef = ref(db, 'livePresence/' + roomId);
+  _vlReset(); _vlBind('snxLiveViewerCount');   // VIEWER-LIST-001
   const presCb  = onValue(presRef, (snap) => {
-    const count = snap.exists() ? Object.keys(snap.val() || {}).length : 0;
-    const el = _el('snxLiveViewerCount');
-    if (el) el.textContent = '👁 ' + count;
+    const count = _vlCount(snap.exists() ? snap.val() : {});
+    _vlSet(snap.exists() ? snap.val() : {}, 'snxLiveViewerCount');
     try { set(ref(db, 'liveRooms/' + roomId + '/viewerCount'), count); } catch (_) {}
   });
 
@@ -1741,10 +1869,9 @@ async function _openViewerScreen(roomId) {
   }
 
   const presAllRef = ref(db, 'livePresence/' + roomId);
+  _vlReset(); _vlBind('snxViewerCount');   // VIEWER-LIST-001
   const presAllCb  = onValue(presAllRef, (s) => {
-    const count = s.exists() ? Object.keys(s.val() || {}).length : 0;
-    const el = _el('snxViewerCount');
-    if (el) el.textContent = '👁 ' + count;
+    _vlSet(s.exists() ? s.val() : {}, 'snxViewerCount');
   });
   _S.viewUnsubs.push(() => off(presAllRef, 'value', presAllCb));
 

@@ -2068,3 +2068,38 @@
   border-top: 1px solid rgba(255, 255, 255, 0.06);
   text-align: center;
 }
+
+/* ══════════════════════════════════════════════════════════
+   VIEWER LIST (VIEWER-LIST-001) — tap the 👁 count
+══════════════════════════════════════════════════════════ */
+.snx-vl-trigger { cursor: pointer; pointer-events: auto; -webkit-tap-highlight-color: transparent; }
+.snx-vl-trigger:active { opacity: 0.7; }
+.snx-vl-sheet { position: absolute; inset: 0; z-index: 70; display: none; }
+.snx-vl-sheet.open { display: block; }
+.snx-vl-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.45); }
+.snx-vl-panel {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  max-height: 60%; display: flex; flex-direction: column;
+  background: rgba(6, 14, 28, 0.97); border-top: 1px solid rgba(0, 174, 239, 0.4);
+  border-radius: 18px 18px 0 0; padding-bottom: env(safe-area-inset-bottom);
+  box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.5);
+}
+@media (min-width: 700px) {
+  .snx-vl-panel { left: auto; right: 16px; bottom: 16px; top: 72px; width: 340px; max-height: none; border-radius: 16px; border: 1px solid rgba(0, 174, 239, 0.4); }
+}
+.snx-vl-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
+.snx-vl-title { color: #fff; font-weight: 900; font-size: 14px; letter-spacing: 0.3px; }
+.snx-vl-close { background: rgba(255, 255, 255, 0.1); border: 0; color: #fff; width: 30px; height: 30px; border-radius: 50%; font-size: 14px; cursor: pointer; }
+.snx-vl-list { overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 6px 8px 12px; }
+.snx-vl-row { display: flex; align-items: center; gap: 12px; padding: 8px; border-radius: 10px; }
+.snx-vl-av {
+  flex: 0 0 38px; width: 38px; height: 38px; border-radius: 50%;
+  background: #0a3a5a center / cover no-repeat; color: #00AEEF;
+  display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 15px;
+  border: 1px solid rgba(0, 174, 239, 0.45);
+}
+.snx-vl-names { min-width: 0; }
+.snx-vl-name { color: #fff; font-size: 14px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.snx-vl-user { color: rgba(255, 255, 255, 0.55); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.snx-vl-you { color: #00AEEF; font-size: 11px; font-weight: 900; margin-left: 4px; }
+.snx-vl-empty, .snx-vl-more { color: rgba(255, 255, 255, 0.55); font-size: 13px; text-align: center; padding: 18px 8px; }
