@@ -38,8 +38,8 @@
  *   v100
  */
 
-const CACHE_VERSION = 'v128';
-const BUILD_ID      = 'SNS-2026-MUX-001';
+const CACHE_VERSION = 'v129';
+const BUILD_ID      = 'SNS-2026-NOMUX-001';
 const CACHE_NAME    = `shadow-nexus-${CACHE_VERSION}`;
 const MEDIA_CACHE   = `shadow-nexus-media-${CACHE_VERSION}`;
 
@@ -312,8 +312,7 @@ self.addEventListener('fetch', (event) => {
 
   // Cross-origin CDN media (images, avatars) — stale-while-revalidate with size cap
   const isMedia = /\.(jpe?g|png|gif|webp|svg|mp4|webm|mp3|m4a|ogg|opus)(\?|$)/i.test(url.pathname);
-  // MUX-001: Mux videos stream from Mux's CDN; don't copy whole MP4s into the cache
-  if (isMedia && url.hostname !== 'stream.mux.com') {
+  if (isMedia) {
     event.respondWith(
       caches.open(MEDIA_CACHE).then(async (cache) => {
         const cached = await cache.match(request);

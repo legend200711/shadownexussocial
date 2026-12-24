@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-REPLAY-001",
-  "swVersion": "v128",
+  "buildId": "SNS-2026-NOMUX-001",
+  "swVersion": "v129",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-REPLAY-001: Live replays. Hosts can turn on 'Save replay' before going live; LiveKit records the live (host and guest boxes) into R2, and when the live ends the host can post the replay to the feed or skip it (skip deletes it). Off unless the worker has an R2 storage key."
+  "note": "SNS-2026-NOMUX-001: Mux removed. Video uploads go to R2 only, as before Mux. Live replays (LiveKit into R2) are unchanged."
 }
