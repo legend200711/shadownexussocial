@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-UNARCHIVE-001">
+<meta name="snx-commit" content="SNS-2026-PUSHPWA-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -12231,38 +12231,38 @@ body.arcade-fs-ios body::after { display:none !important; }
      fully loaded). Saves the FCM token to Firestore so we can push
      to this device. Works on PC browser + Android PWA + installed PWA.
   ─────────────────────────────────────────────────────────────────── */
-  async function initPushNotifications() {
+  // PUSH-PWA-001: opts.ask = true only when called from a tap (the "Turn on"
+  // button). iOS home-screen apps ignore a permission request that is not
+  // made from a tap, so at startup we never ask — we show the card instead.
+  async function initPushNotifications(opts) {
+    opts = opts || {};
     if (!messaging) {
       console.warn('[FCM] Messaging not initialised — browser may not support it.');
-      return;
+      _snxPushCard();   // iPhone Safari tab: explain Add to Home Screen
+      return 'unsupported';
     }
     if (!('Notification' in window)) {
       console.warn('[FCM] This browser does not support the Notification API.');
-      return;
+      _snxPushCard();   // iPhone Safari tab: explain Add to Home Screen
+      return 'unsupported';
     }
     if (!('serviceWorker' in navigator)) {
       console.warn('[FCM] Service workers not supported — push disabled.');
-      return;
+      return 'unsupported';
     }
 
-    // ── Step 1: Derive the correct scope from the page URL ──
-    // The FCM SW must be registered under the same scope as the app.
-    // App is served from the root of shadownexussocial.online — scope is always './'.
+    // ── Step 1: use the app's own service worker (sw.js) ──
+    // PUSH-PWA-001: sw.js shows every push. Registering firebase-messaging-sw.js
+    // here (when the app had not registered sw.js yet, e.g. a cold start of the
+    // home-screen app) swapped the worker back and forth on every launch.
+    // Registering the same URL as script.js just returns that registration.
     const swScope = './';
-    const swPath  = swScope + 'firebase-messaging-sw.js';
+    const swPath  = swScope + 'sw.js';
 
     let swReg = null;
     try {
-      // Use an existing registration if one already controls the scope to avoid
-      // redundant registrations and the "scope already claimed" error.
-      const existing = await navigator.serviceWorker.getRegistrations();
-      swReg = existing.find(r => r.scope && r.scope.includes(swScope.replace('./', '')));
-      if (!swReg) {
-        swReg = await navigator.serviceWorker.register(swPath, { scope: swScope });
-        console.log('[FCM-SW] Registered, scope:', swReg.scope);
-      } else {
-        console.log('[FCM-SW] Reusing existing registration, scope:', swReg.scope);
-      }
+      swReg = await navigator.serviceWorker.register(swPath, { scope: swScope });
+      console.log('[FCM-SW] Using app service worker, scope:', swReg.scope);
 
       // ── Step 2: Wait until the SW is active before calling getToken ──
       // getToken() fails if the SW is still in the "installing" state.
@@ -12280,28 +12280,29 @@ body.arcade-fs-ios body::after { display:none !important; }
       }
     } catch (swErr) {
       console.error('[FCM] Service worker registration error:', swErr.message);
-      return;
+      return 'sw-error';
     }
 
     // ── Step 3: Request notification permission ──
     if (Notification.permission === 'denied') {
       console.warn('[FCM] Notification permission was denied by the user. Push notifications are disabled.');
-      return;
+      return 'denied';
     }
 
     let permission = Notification.permission;
     if (permission !== 'granted') {
+      if (!opts.ask) { _snxPushCard(); return 'needs-tap'; }   // PUSH-PWA-001
       try {
         permission = await Notification.requestPermission();
       } catch (permErr) {
         console.error('[FCM] requestPermission() threw:', permErr.message);
-        return;
+        return 'error';
       }
     }
 
     if (permission !== 'granted') {
       console.warn('[FCM] Notification permission not granted (status:', permission + ').');
-      return;
+      return permission === 'denied' ? 'denied' : 'dismissed';
     }
 
     // ── Step 4: Get/refresh the FCM token ──
@@ -12313,13 +12314,15 @@ body.arcade-fs-ios body::after { display:none !important; }
     } catch (tokenErr) {
       console.error('[FCM] getToken() failed:', tokenErr.message,
         '\n  Common causes: VAPID key mismatch, SW scope wrong, Firebase project config wrong.');
-      return;
+      window._snxPushLastError = tokenErr.message;
+      return 'token-error';
     }
 
     if (!fcmToken) {
       console.warn('[FCM] getToken() returned null — no push subscription created.');
-      return;
+      return 'token-error';
     }
+    _snxPushCardHide();
 
     console.log('[FCM] Token obtained:', fcmToken.substring(0, 20) + '…');
 
@@ -12375,7 +12378,84 @@ body.arcade-fs-ios body::after { display:none !important; }
         toastNotification('🔔 ' + body);
       });
     }
+    return 'ok';
   }
+
+  /* ── PUSH-PWA-001: "Turn on notifications" card ─────────────────────────
+     iOS only lets a home-screen app ask for notification permission from a
+     tap, and only home-screen apps can get notifications at all. The card is
+     that tap (or, in an iPhone Safari tab, explains Add to Home Screen).
+     "Not now" hides it for 7 days. */
+  const _SNX_PUSH_CARD_SNOOZE = 7 * 24 * 60 * 60 * 1000;
+  function _snxPushEnv() {
+    const ua = navigator.userAgent || '';
+    const ios = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+    const canPush = 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window && !!messaging;
+    return { ios, standalone, canPush };
+  }
+  function _snxPushCardHide() {
+    const c = document.getElementById('snxPushCard');
+    if (c) c.remove();
+  }
+  function _snxPushCard() {
+    try {
+      if (!currentUser || document.getElementById('snxPushCard')) return;
+      if (Number(localStorage.getItem('snxPushCardSnooze') || 0) > Date.now()) return;
+      const env = _snxPushEnv();
+      let mode = '';
+      if (env.ios && !env.standalone) mode = 'install';
+      else if (env.canPush && Notification.permission === 'default') mode = 'ask';
+      if (!mode) return;
+      const card = document.createElement('div');
+      card.id = 'snxPushCard';
+      card.setAttribute('role', 'dialog');
+      card.setAttribute('aria-label', 'Turn on notifications');
+      card.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:9000;width:min(420px,calc(100vw - 24px));'
+        + 'background:linear-gradient(160deg,#071226,#0b1a33);border:1px solid rgba(0,174,239,.45);border-radius:14px;padding:14px 16px;box-shadow:0 10px 40px rgba(0,0,0,.7);color:#dbeeff;font-size:14px;line-height:1.45;';
+      card.innerHTML = mode === 'ask'
+        ? '<div style="font-weight:800;margin-bottom:4px;">🔔 Turn on notifications</div>'
+          + '<div style="color:#9ab8d4;font-size:13px;margin-bottom:10px;">Get alerts for messages, friend requests and lives, even when the app is closed.</div>'
+          + '<div style="display:flex;gap:8px;"><button id="snxPushCardOn" style="flex:1;padding:9px;border-radius:10px;font-weight:700;">Turn on</button>'
+          + '<button id="snxPushCardLater" style="flex:1;padding:9px;border-radius:10px;">Not now</button></div>'
+        : '<div style="font-weight:800;margin-bottom:4px;">🔔 Want notifications on your iPhone?</div>'
+          + '<div style="color:#9ab8d4;font-size:13px;margin-bottom:10px;">iPhone only sends notifications to apps on your Home Screen. Tap <b>Share</b> <span aria-hidden="true">⬆️</span> then <b>Add to Home Screen</b>, open Shadow Nexus from there, and turn notifications on.</div>'
+          + '<div style="display:flex;gap:8px;"><button id="snxPushCardLater" style="flex:1;padding:9px;border-radius:10px;">Got it</button></div>';
+      document.body.appendChild(card);
+      const later = document.getElementById('snxPushCardLater');
+      if (later) later.addEventListener('click', () => {
+        try { localStorage.setItem('snxPushCardSnooze', String(Date.now() + _SNX_PUSH_CARD_SNOOZE)); } catch (_) {}
+        _snxPushCardHide();
+      });
+      const on = document.getElementById('snxPushCardOn');
+      if (on) on.addEventListener('click', () => window.snxTurnOnPush(on));
+    } catch (e) { console.warn('[FCM] push card:', e && e.message); }
+  }
+  // Tap handler: ask for permission straight away (still inside the tap), then sign up.
+  window.snxTurnOnPush = async function(btn) {
+    if (!('Notification' in window)) { toastNotification('Notifications are not supported here.'); return 'unsupported'; }
+    if (btn) { btn.disabled = true; btn.textContent = 'Turning on…'; }
+    let perm = Notification.permission;
+    if (perm === 'default') {
+      try { perm = await Notification.requestPermission(); } catch (_) { perm = Notification.permission; }
+    }
+    let r = perm;
+    if (perm === 'granted') r = await initPushNotifications({ ask: true });
+    if (r === 'ok') {
+      _snxPushCardHide();
+      toastNotification('🔔 Notifications are on');
+    } else if (r === 'denied') {
+      _snxPushCardHide();
+      toastNotification(_snxPushEnv().ios
+        ? '🚫 Notifications are blocked. Turn them on in iPhone Settings → Notifications → Shadow Nexus.'
+        : '🚫 Notifications are blocked. Allow them in your browser\'s site settings.');
+    } else if (r === 'token-error') {
+      toastNotification('⚠️ Could not finish turning on notifications. Try again in a moment.');
+      if (btn) { btn.disabled = false; btn.textContent = 'Try again'; }
+    } else if (btn) { btn.disabled = false; btn.textContent = 'Turn on'; }
+    if (typeof _updatePushStatusLabel === 'function') { try { _updatePushStatusLabel(); } catch (_) {} }
+    return r;
+  };
 
   // Show queued in-app alerts (sound + OS notification + toast). Shared by
   // the private queue (PRIVACY-001) and the legacy public queue.
@@ -23970,6 +24050,8 @@ window.requestPushPermission = async function() {
         if (btn) btn.style.display = 'none';
         return;
     }
+    // PUSH-PWA-001: same path as the "Turn on notifications" card
+    if (typeof window.snxTurnOnPush === 'function') { await window.snxTurnOnPush(btn); return; }
     const permission = await Notification.requestPermission();
     if (permission === 'granted') {
         if (lbl) lbl.textContent = '✅ Enabled — notifications are on';
@@ -31753,7 +31835,7 @@ window.switchAdminTab = function(tab) {
 <script src="profile-theme.js?v=SNS-2026-ALBUM-PRIVACY-001"></script>
 
 <!-- ── Shadow Nexus Platform Upgrade (Status, Announcements, Search, Security, Maintenance, Audit) ── -->
-<script src="shadow-nexus-upgrade.js?v=SNS-2026-UNARCHIVE-001"></script>
+<script src="shadow-nexus-upgrade.js?v=SNS-2026-PUSHPWA-001"></script>
 
 
 <!-- ████████████████████████████████████████████████████████████
@@ -32198,8 +32280,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-UNARCHIVE-001';
-  var SW_VER   = 'v131';
+  var BUILD_ID = 'SNS-2026-PUSHPWA-001';
+  var SW_VER   = 'v132';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32477,10 +32559,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-UNARCHIVE-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-PUSHPWA-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v131' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v132' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32595,7 +32677,7 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-UNARCHIVE-001';
+  var _SNX_BUILD    = 'SNS-2026-PUSHPWA-001';
   var _SNX_SW_VER   = 'v117';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
@@ -34254,7 +34336,7 @@ window.snxFounderPanelCleanup = (function() {
      Must load AFTER snx-adaptive-performance.js so getPerfMode() works.
      Build: SNS-2026-STAGE2B-001
      ═══════════════════════════════════════════════════════════ -->
-<script src="snx-feature-loader.js?v=SNS-2026-UNARCHIVE-001"></script>
+<script src="snx-feature-loader.js?v=SNS-2026-PUSHPWA-001"></script>
 <!-- Shadow Nexus TV creator credit on profiles (small, read-only; removable) -->
 <script src="snx-tv-credit.js?v=SNS-2026-TV-CREDIT-001" defer></script>
 
