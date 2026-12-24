@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-CONVDEL-001">
+<meta name="snx-commit" content="SNS-2026-UNARCHIVE-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -17781,10 +17781,10 @@ body.arcade-fs-ios body::after { display:none !important; }
             (c.lastText||'').toLowerCase().includes(q)
         ) : [..._ibAllConvs];
 
-        // Apply active filter
+        // Apply active filter (UNARCHIVE-001: archived chats only show in the 📁 Archived view)
+        rows = _ibFilterMode === 'archived' ? rows.filter(c => c.archived) : rows.filter(c => !c.archived);
         if (_ibFilterMode === 'unread')   rows = rows.filter(c => c.unread > 0);
         if (_ibFilterMode === 'pinned')   rows = rows.filter(c => c.pinned);
-        if (_ibFilterMode === 'archived') rows = rows.filter(c => c.archived);
 
         // Sort: unread → pinned → recent activity
         rows.sort((a, b) => {
@@ -17796,7 +17796,8 @@ body.arcade-fs-ios body::after { display:none !important; }
         });
 
         const countEl = document.getElementById('inboxConvCount');
-        if (countEl) countEl.textContent = _ibAllConvs.length ? _ibAllConvs.length + ' chats' : '';
+        const _ibShown = _ibAllConvs.filter(c => _ibFilterMode === 'archived' ? c.archived : !c.archived).length;
+        if (countEl) countEl.textContent = _ibShown ? _ibShown + (_ibFilterMode === 'archived' ? ' archived' : ' chats') : '';
 
         if (!rows.length) {
             const emptyMsg = q ? 'No conversations match.' :
@@ -17904,7 +17905,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                     otherTyping, lastText, lastTs: data.lastMsgTs || 0,
                     unread, pinned, muted, archived, deleted
                 };
-            }).filter(c => c.otherUid && !c.archived && !c.deleted);
+            }).filter(c => c.otherUid && !c.deleted);   // UNARCHIVE-001: archived kept for the 📁 Archived view
 
             _ibAllConvs = convRows;
             _ibUpdateBadge(totalUnread);
@@ -18365,6 +18366,9 @@ body.arcade-fs-ios body::after { display:none !important; }
                     // Sender had deleted this chat → messaging again restores it
                     ...(snap.exists() && snap.data()[`deleted_${currentUser.uid}`]
                         ? { [`deleted_${currentUser.uid}`]: false, [`archived_${currentUser.uid}`]: false } : {}),
+                    // UNARCHIVE-001: sending in an archived chat moves it back to your chats
+                    ...(snap.exists() && snap.data()[`archived_${currentUser.uid}`]
+                        ? { [`archived_${currentUser.uid}`]: false } : {}),
                 };
                 tx.set(chatRef, upd, { merge: true });
             });
@@ -18542,6 +18546,8 @@ body.arcade-fs-ios body::after { display:none !important; }
         if (pinEl) pinEl.textContent = (conv?.pinned ? '📌 Unpin' : '📌 Pin');
         const muteEl = document.getElementById('ctxMuteConv');
         if (muteEl) muteEl.textContent = (conv?.muted ? '🔔 Unmute' : '🔕 Mute');
+        const archEl = document.getElementById('ctxArchiveConv');
+        if (archEl) archEl.textContent = (conv?.archived ? '📤 Unarchive' : '📁 Archive');
 
         menu.style.display = 'block';
         // Position intelligently
@@ -18578,8 +18584,13 @@ body.arcade-fs-ios body::after { display:none !important; }
     window.inboxCtxArchive    = async function() {
         const u = _ibCtxUid; _ibHideConvCtxMenu(); if (!u || !currentUser) return;
         const chId = [currentUser.uid, u].sort().join('_');
-        const upd = {}; upd[`archived_${currentUser.uid}`] = true;
-        try { await updateDoc(doc(db, 'chats', chId), upd); toastNotification('📁 Archived'); if (_ibActiveUid === u) inboxBackToList(); } catch(e) { toastNotification('Could not archive: ' + e.message); }
+        const wasArchived = !!(_ibAllConvs.find(c => c.otherUid === u) || {}).archived;   // UNARCHIVE-001
+        const upd = {}; upd[`archived_${currentUser.uid}`] = !wasArchived;
+        try {
+            await updateDoc(doc(db, 'chats', chId), upd);
+            toastNotification(wasArchived ? '📤 Moved back to your chats' : '📁 Archived — find it with the ⊟ filter button');
+            if (!wasArchived && _ibActiveUid === u) inboxBackToList();
+        } catch(e) { toastNotification((wasArchived ? 'Could not unarchive: ' : 'Could not archive: ') + e.message); }
     };
     window.inboxCtxMarkUnread = async function() {
         const u = _ibCtxUid; _ibHideConvCtxMenu(); if (!u || !currentUser) return;
@@ -18739,11 +18750,16 @@ body.arcade-fs-ios body::after { display:none !important; }
 
     // ── Filter cycling ────────────────────────────────────────
     window.inboxCycleFilter = function(btn) {
-        const modes = ['all', 'unread', 'pinned'];
+        const modes = ['all', 'unread', 'pinned', 'archived'];
         const idx = modes.indexOf(_ibFilterMode);
         _ibFilterMode = modes[(idx + 1) % modes.length];
-        const labels = { all: '⊟', unread: '🔵', pinned: '📌' };
-        if (btn) btn.textContent = labels[_ibFilterMode];
+        const labels = { all: '⊟', unread: '🔵', pinned: '📌', archived: '📁' };
+        const titles = { all: 'Showing all chats — tap for unread', unread: 'Showing unread — tap for pinned',
+                         pinned: 'Showing pinned — tap for archived', archived: 'Showing archived — tap for all chats' };
+        if (btn) { btn.textContent = labels[_ibFilterMode]; btn.title = titles[_ibFilterMode]; }
+        if (typeof toastNotification === 'function') {
+            toastNotification({ all: '💬 All chats', unread: '🔵 Unread chats', pinned: '📌 Pinned chats', archived: '📁 Archived chats' }[_ibFilterMode]);
+        }
         _ibPaint();
     };
 
@@ -19620,6 +19636,9 @@ body.arcade-fs-ios body::after { display:none !important; }
                   // Sender had deleted this chat → messaging again restores it
                   ...(snap.exists() && snap.data()[`deleted_${currentUser.uid}`]
                       ? { [`deleted_${currentUser.uid}`]: false, [`archived_${currentUser.uid}`]: false } : {}),
+                  // UNARCHIVE-001: sending in an archived chat moves it back to your chats
+                  ...(snap.exists() && snap.data()[`archived_${currentUser.uid}`]
+                      ? { [`archived_${currentUser.uid}`]: false } : {}),
               };
               tx.set(chatRef, upd, { merge: true });
           });
@@ -31734,7 +31753,7 @@ window.switchAdminTab = function(tab) {
 <script src="profile-theme.js?v=SNS-2026-ALBUM-PRIVACY-001"></script>
 
 <!-- ── Shadow Nexus Platform Upgrade (Status, Announcements, Search, Security, Maintenance, Audit) ── -->
-<script src="shadow-nexus-upgrade.js?v=SNS-2026-CONVDEL-001"></script>
+<script src="shadow-nexus-upgrade.js?v=SNS-2026-UNARCHIVE-001"></script>
 
 
 <!-- ████████████████████████████████████████████████████████████
@@ -32179,8 +32198,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-CONVDEL-001';
-  var SW_VER   = 'v130';
+  var BUILD_ID = 'SNS-2026-UNARCHIVE-001';
+  var SW_VER   = 'v131';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32458,10 +32477,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-CONVDEL-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-UNARCHIVE-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v130' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v131' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32576,7 +32595,7 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-CONVDEL-001';
+  var _SNX_BUILD    = 'SNS-2026-UNARCHIVE-001';
   var _SNX_SW_VER   = 'v117';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
@@ -34235,7 +34254,7 @@ window.snxFounderPanelCleanup = (function() {
      Must load AFTER snx-adaptive-performance.js so getPerfMode() works.
      Build: SNS-2026-STAGE2B-001
      ═══════════════════════════════════════════════════════════ -->
-<script src="snx-feature-loader.js?v=SNS-2026-CONVDEL-001"></script>
+<script src="snx-feature-loader.js?v=SNS-2026-UNARCHIVE-001"></script>
 <!-- Shadow Nexus TV creator credit on profiles (small, read-only; removable) -->
 <script src="snx-tv-credit.js?v=SNS-2026-TV-CREDIT-001" defer></script>
 

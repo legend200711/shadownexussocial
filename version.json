@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-CONVDEL-001",
-  "swVersion": "v130",
+  "buildId": "SNS-2026-UNARCHIVE-001",
+  "swVersion": "v131",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-CONVDEL-001: Deleting a whole conversation from the Inbox works again (the confirm box's background was covering its Delete button, so tapping Delete just closed the box). Each conversation in the Inbox now has a visible trash button, and an open chat has one at the top."
+  "note": "SNS-2026-UNARCHIVE-001: Archived chats can be found and brought back. The Inbox filter button now cycles All, Unread, Pinned and Archived; long-press an archived chat for Unarchive; sending a message in an archived chat also moves it back."
 }
