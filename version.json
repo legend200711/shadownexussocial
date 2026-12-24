@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-LIVEKIT-001",
-  "swVersion": "v126",
+  "buildId": "SNS-2026-MUX-001",
+  "swVersion": "v127",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-LIVEKIT-001: Live video now goes through LiveKit (host, guests and viewers), so the host no longer sends a separate video stream to every viewer. Anyone who cannot use LiveKit automatically gets the direct connection, as before. Guest boxes, requests, viewer list, chat and likes stay on Firebase."
+  "note": "SNS-2026-MUX-001: New videos in posts, stories and messages upload to Mux, which streams them smoothly (quality follows the viewer's connection) and adds thumbnails. If Mux is not set up or fails, videos upload to R2 as before. Old videos are unchanged."
 }
