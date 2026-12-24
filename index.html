@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-LIVE-CLEANUP-002">
+<meta name="snx-commit" content="SNS-2026-MSG-DEL-003">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -18878,25 +18878,23 @@ body.arcade-fs-ios body::after { display:none !important; }
             console.warn('[SNS-MSG-DELETE] deleteMessage: missing chatId or msgIndex', { chatId, msgIndex });
             return;
         }
+        const L = (m) => Object.assign(new Error(m), { snxLogical: true });
         try {
             let otherUid = null;
-            await runTransaction(db, async (tx) => {
-                const ref  = doc(db, 'chats', chatId);
-                const snap = await tx.get(ref);
-                if (!snap.exists()) throw new Error('conversation-not-found');
-                const msgs = [...(snap.data().messages || [])];
-                if (!msgs[msgIndex]) throw new Error('message-not-found');
-                const parts = snap.data().participants || [];
-                if (!parts.includes(currentUser.uid)) throw new Error('not-a-participant');
+            await window._snxChatMutate(chatId, (data) => {
+                const msgs = [...(data.messages || [])];
+                if (!msgs[msgIndex]) throw L('message-not-found');
+                const parts = data.participants || [];
+                if (!parts.includes(currentUser.uid)) throw L('not-a-participant');
                 otherUid = parts.find(p => p !== currentUser.uid) || null;
 
                 if (forEveryone) {
-                    if (msgs[msgIndex].sender !== currentUser.uid) throw new Error('not-sender');
+                    if (msgs[msgIndex].sender !== currentUser.uid) throw L('not-sender');
                     msgs[msgIndex] = {
                         sender:    msgs[msgIndex].sender,
                         type:      'deleted',
                         text:      null,
-                        timestamp: msgs[msgIndex].timestamp,
+                        timestamp: msgs[msgIndex].timestamp != null ? msgs[msgIndex].timestamp : 0,
                         deleted:   true,
                         deletedAt: Date.now(),
                         deletedBy: currentUser.uid
@@ -18904,8 +18902,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                 } else {
                     msgs[msgIndex] = { ...msgs[msgIndex], [`deletedFor_${currentUser.uid}`]: true };
                 }
-                const upd = { messages: msgs, ..._ibLastMsgUpdate(msgs, msgIndex, currentUser.uid) };
-                tx.update(ref, upd);
+                return { update: { messages: msgs, ..._ibLastMsgUpdate(msgs, msgIndex, currentUser.uid) } };
             });
             console.log('[SNS-MSG-DELETE]', forEveryone ? 'delete-for-everyone' : 'delete-for-me', { chatId, msgIdx: msgIndex });
             // Update notification preview on recipient side — best-effort
@@ -18930,7 +18927,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                 toastNotification('⛔ You can only delete your own messages for everyone.');
             } else {
                 console.error('[SNS-MSG-DELETE][ERROR] deleteMessage', { chatId, msgIdx: msgIndex, op: forEveryone ? 'for-everyone' : 'for-me', code: err.code, msg: err.message });
-                toastNotification("Couldn't delete message. Please try again.");
+                toastNotification(window._snxMsgDelErrText(err));
             }
         }
     };
@@ -19151,32 +19148,92 @@ body.arcade-fs-ios body::after { display:none !important; }
         return { lastMsgTs: 0 }; // no visible messages left
     }
 
+    /* ── [MSG-DEL-003] Shared save for message deletes ──────────────────────
+       The save used to be one transaction only. A transaction must reach the
+       server and fails at once on a weak or just-resumed phone connection, or
+       when anything else changes the chat at the same moment (read receipts,
+       typing) — the person saw "Couldn't delete message". Now: two tries as
+       a transaction, then a plain update from the latest copy (the live chat
+       listener keeps it current), which also works offline and syncs later.
+       mutate(data) returns the update; throwing an Error with .snxLogical
+       (not found, not the sender) stops without retrying. */
+    function _snxClean(v) {
+        if (Array.isArray(v)) return v.map(_snxClean);
+        if (v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype) {
+            const o = {};
+            for (const k of Object.keys(v)) if (v[k] !== undefined) o[k] = _snxClean(v[k]);
+            return o;
+        }
+        return v;
+    }
+    window._snxChatMutate = async function(chatId, mutate) {
+        const ref = doc(db, 'chats', chatId);
+        const run = (data) => _snxClean(mutate(data));
+        let lastErr = null;
+        // Known offline → no transaction (it can only fail, after several seconds).
+        const offline = (typeof navigator !== 'undefined' && navigator.onLine === false);
+        for (let attempt = 1; attempt <= 2 && !offline; attempt++) {
+            try {
+                let res;
+                await runTransaction(db, async (tx) => {
+                    const snap = await tx.get(ref);
+                    if (!snap.exists()) throw Object.assign(new Error('conversation-not-found'), { snxLogical: true });
+                    res = run(snap.data());
+                    tx.update(ref, res.update);
+                });
+                return res;
+            } catch (e) {
+                if (e && e.snxLogical) throw e;
+                lastErr = e;
+                console.warn('[SNS-MSG-DELETE] transaction attempt ' + attempt + ' failed:', e && (e.code || e.message));
+                // No connection: a second transaction would fail the same way.
+                if (e && e.code === 'unavailable') break;
+                if (attempt < 2) await new Promise(r => setTimeout(r, 400));
+            }
+        }
+        // Fallback: latest copy (server if reachable, else the local cache).
+        let snap;
+        try { snap = await getDoc(ref); } catch (_) { snap = await getDocFromCache(ref); }
+        if (!snap || !snap.exists()) throw Object.assign(new Error('conversation-not-found'), { snxLogical: true });
+        const res = run(snap.data());
+        const write = updateDoc(ref, res.update);
+        // Offline the write is kept on the phone and sent when back online;
+        // the message already shows as deleted, so don't wait for the server.
+        const done = await Promise.race([write.then(() => 'saved'), new Promise(r => setTimeout(() => r('queued'), 2500))]);
+        if (done === 'queued') write.catch(e => console.error('[SNS-MSG-DELETE][ERROR] queued delete failed', e && (e.code || e.message)));
+        console.log('[SNS-MSG-DELETE] saved without transaction (' + done + ') after:', lastErr && (lastErr.code || lastErr.message));
+        return res;
+    };
+    window._snxMsgDelErrText = function(e) {
+        const why = e && (e.code || e.message) ? String(e.code || e.message).replace(/^firestore\//, '') : 'unknown';
+        if (why === 'message-not-found') return "Couldn't find that message — it may have been deleted already.";
+        if (why === 'permission-denied') return "Couldn't delete message: not allowed (permission-denied).";
+        return "Couldn't delete message (" + why + "). Please try again.";
+    };
+
     window.msgCtxDeleteMe = async function() {
         _ctxHide();
         if (_ctxChId === null || _ctxIdx === null || !currentUser) return;
         const capturedChId = _ctxChId;
         const capturedIdx  = _ctxIdx;
         const capturedMsg  = _ctxMsg;
+        const L = (m) => Object.assign(new Error(m), { snxLogical: true });
         try {
-            await runTransaction(db, async (tx) => {
-                const ref  = doc(db, 'chats', capturedChId);
-                const snap = await tx.get(ref);
-                if (!snap.exists()) throw new Error('conversation-not-found');
-                const msgs = [...(snap.data().messages || [])];
+            await window._snxChatMutate(capturedChId, (data) => {
+                const msgs = [...(data.messages || [])];
                 const i = _ctxLocate(msgs, capturedIdx, capturedMsg);
-                if (i < 0) throw new Error('message-not-found');
+                if (i < 0) throw L('message-not-found');
                 // Verify this user is a participant
-                const parts = snap.data().participants || [];
-                if (!parts.includes(currentUser.uid)) throw new Error('not-a-participant');
+                const parts = data.participants || [];
+                if (!parts.includes(currentUser.uid)) throw L('not-a-participant');
                 msgs[i] = { ...msgs[i], [`deletedFor_${currentUser.uid}`]: true };
-                const upd = { messages: msgs, ..._ibLastMsgUpdate(msgs, i, currentUser.uid) };
-                tx.update(ref, upd);
+                return { update: { messages: msgs, ..._ibLastMsgUpdate(msgs, i, currentUser.uid) } };
             });
             console.log('[SNS-MSG-DELETE] delete-for-me', { chatId: capturedChId, msgIdx: capturedIdx });
             toastNotification('🗑 Message deleted for you.');
         } catch(e) {
             console.error('[SNS-MSG-DELETE][ERROR] delete-for-me', { chatId: capturedChId, msgIdx: capturedIdx, code: e.code, msg: e.message });
-            toastNotification("Couldn't delete message. Please try again.");
+            toastNotification(window._snxMsgDelErrText(e));
         }
     };
 
@@ -19188,31 +19245,28 @@ body.arcade-fs-ios body::after { display:none !important; }
         const capturedChId = _ctxChId;
         const capturedIdx  = _ctxIdx;
         const capturedMsg  = _ctxMsg;
+        const L = (m) => Object.assign(new Error(m), { snxLogical: true });
         try {
             let otherUid = null;
-            await runTransaction(db, async (tx) => {
-                const ref  = doc(db, 'chats', capturedChId);
-                const snap = await tx.get(ref);
-                if (!snap.exists()) throw new Error('conversation-not-found');
-                const msgs = [...(snap.data().messages || [])];
+            await window._snxChatMutate(capturedChId, (data) => {
+                const msgs = [...(data.messages || [])];
                 const i = _ctxLocate(msgs, capturedIdx, capturedMsg);
-                if (i < 0) throw new Error('message-not-found');
+                if (i < 0) throw L('message-not-found');
                 // Security: only the sender may delete for everyone
-                if (msgs[i].sender !== currentUser.uid) throw new Error('not-sender');
-                const parts = snap.data().participants || [];
+                if (msgs[i].sender !== currentUser.uid) throw L('not-sender');
+                const parts = data.participants || [];
                 otherUid = parts.find(p => p !== currentUser.uid) || null;
                 // Tombstone — preserve sender + timestamp, wipe content
                 msgs[i] = {
                     sender:    msgs[i].sender,
                     type:      'deleted',
                     text:      null,
-                    timestamp: msgs[i].timestamp,
+                    timestamp: msgs[i].timestamp != null ? msgs[i].timestamp : 0,
                     deleted:   true,
                     deletedAt: Date.now(),
                     deletedBy: currentUser.uid
                 };
-                const upd = { messages: msgs, ..._ibLastMsgUpdate(msgs, i, currentUser.uid) };
-                tx.update(ref, upd);
+                return { update: { messages: msgs, ..._ibLastMsgUpdate(msgs, i, currentUser.uid) } };
             });
             console.log('[SNS-MSG-DELETE] delete-for-everyone', { chatId: capturedChId, msgIdx: capturedIdx });
             toastNotification('✓ Message deleted for everyone.');
@@ -19238,7 +19292,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                 toastNotification('⛔ You can only delete your own messages for everyone.');
             } else {
                 console.error('[SNS-MSG-DELETE][ERROR] delete-for-everyone', { chatId: capturedChId, msgIdx: capturedIdx, code: e.code, msg: e.message });
-                toastNotification("Couldn't delete message. Please try again.");
+                toastNotification(window._snxMsgDelErrText(e));
             }
         }
     };
@@ -19263,10 +19317,18 @@ body.arcade-fs-ios body::after { display:none !important; }
     // at 1000 messages (oldest dropped), which shifts indexes, so confirm by
     // sender + timestamp and search if the index no longer matches.
     function _ctxLocate(msgs, idx, ref) {
-        const same = (m) => m && ref && m.sender === ref.sender && (m.timestamp || 0) === (ref.timestamp || 0);
+        // MSG-DEL-003: timestamps compared by value (older messages can hold a
+        // Firestore Timestamp, a new object on every read); text as a backup.
+        const ts = (t) => t == null ? 0 : typeof t === 'number' ? t
+            : (typeof t.toMillis === 'function' ? t.toMillis()
+            : (t.seconds != null ? t.seconds * 1000 + Math.round((t.nanoseconds || 0) / 1e6) : (Number(t) || 0)));
+        const same = (m) => m && ref && m.sender === ref.sender && ts(m.timestamp) === ts(ref.timestamp);
         if (!ref) return msgs[idx] ? idx : -1;
         if (same(msgs[idx])) return idx;
         for (let i = msgs.length - 1; i >= 0; i--) if (same(msgs[i])) return i;
+        const byText = [];
+        msgs.forEach((m, i) => { if (m && m.sender === ref.sender && (m.text || '') === (ref.text || '') && (m.imageUrl || '') === (ref.imageUrl || '')) byText.push(i); });
+        if (byText.length === 1) return byText[0];
         return -1;
     }
 
@@ -31655,7 +31717,7 @@ window.switchAdminTab = function(tab) {
 <script src="profile-theme.js?v=SNS-2026-ALBUM-PRIVACY-001"></script>
 
 <!-- ── Shadow Nexus Platform Upgrade (Status, Announcements, Search, Security, Maintenance, Audit) ── -->
-<script src="shadow-nexus-upgrade.js?v=SNS-2026-LIVE-CLEANUP-002"></script>
+<script src="shadow-nexus-upgrade.js?v=SNS-2026-MSG-DEL-003"></script>
 
 
 <!-- ████████████████████████████████████████████████████████████
@@ -32100,8 +32162,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-LIVE-CLEANUP-002';
-  var SW_VER   = 'v119';
+  var BUILD_ID = 'SNS-2026-MSG-DEL-003';
+  var SW_VER   = 'v120';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32379,10 +32441,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-LIVE-CLEANUP-002' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-MSG-DEL-003' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v119' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v120' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32497,7 +32559,7 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-LIVE-CLEANUP-002';
+  var _SNX_BUILD    = 'SNS-2026-MSG-DEL-003';
   var _SNX_SW_VER   = 'v117';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
@@ -34156,7 +34218,7 @@ window.snxFounderPanelCleanup = (function() {
      Must load AFTER snx-adaptive-performance.js so getPerfMode() works.
      Build: SNS-2026-STAGE2B-001
      ═══════════════════════════════════════════════════════════ -->
-<script src="snx-feature-loader.js?v=SNS-2026-LIVE-CLEANUP-002"></script>
+<script src="snx-feature-loader.js?v=SNS-2026-MSG-DEL-003"></script>
 <!-- Shadow Nexus TV creator credit on profiles (small, read-only; removable) -->
 <script src="snx-tv-credit.js?v=SNS-2026-TV-CREDIT-001" defer></script>
 
