@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-MSG-DEL-003",
-  "swVersion": "v120",
+  "buildId": "SNS-2026-LIVE-CLEANUP-003",
+  "swVersion": "v121",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-MSG-DEL-003: Deleting a message no longer fails with \"Couldn't delete message\" on a weak or dropped connection or in a busy chat: it retries, and offline the delete is kept and saved when the phone reconnects. If it still fails, the message now says why."
+  "note": "SNS-2026-LIVE-CLEANUP-003: The Founder clean-up of old live streams uses its own timer, so a run the older version left half-done no longer blocks it for 12 hours."
 }
