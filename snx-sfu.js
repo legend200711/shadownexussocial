@@ -149,6 +149,8 @@ window.snxSfu = {
       ? window._snxSfuDevUrl.trim()
       : null;
 
+    // LIVEKIT-001: the worker says which media service this pass is for.
+    if (data.provider === 'livekit' || data.provider === 'mediasoup') _providerType = data.provider;
     const resolvedUrl = devUrl || data.url;
     if (!resolvedUrl) {
       throw new Error(
@@ -160,7 +162,7 @@ window.snxSfu = {
     if (devUrl) {
       console.log('[SNX-SFU] Using dev URL override:', devUrl);
     }
-    return { token: data.token, url: resolvedUrl };
+    return { token: data.token, url: resolvedUrl, provider: _providerType, role: data.role };
   },
 
   /**
@@ -199,18 +201,14 @@ window.snxSfu = {
     const type = _providerType;
     console.log('[SNX LIVE] Media provider:', type);
     console.log('[SNX-SFU] connect — provider:', type, 'room:', options.roomName, 'role:', options.role);
-    if (type !== 'mediasoup') {
-      console.warn('[SNX LIVE] ⚠ ACTIVE PROVIDER = ' + type.toUpperCase() +
-        ' — mediasoup is NOT active. Multi-guest/viewer distribution will NOT work.');
+    if (type === 'p2p') {
+      console.warn('[SNX LIVE] ⚠ ACTIVE PROVIDER = P2P — multi-guest/viewer distribution will NOT work.');
     }
 
     if (type === 'mediasoup') {
       _provider = new _SnxMediasoupProvider();
     } else if (type === 'livekit') {
-      // DEPRECATED — LiveKit Cloud.  Kept for emergency rollback only.
-      // Requires LIVEKIT_API_KEY / LIVEKIT_API_SECRET to be configured.
-      // WARNING: This path does NOT satisfy the SNX self-hosted requirement.
-      console.warn('[SNX-SFU] ⚠ LiveKit provider is DEPRECATED and should not be used in production.');
+      // LIVEKIT-001: LiveKit Cloud (passes issued by the worker).
       _provider = new _LiveKitProvider();
     } else {
       // p2p fallback — limited: no guest-to-guest visibility, no viewer-sees-guests
@@ -218,11 +216,14 @@ window.snxSfu = {
       _provider = new _P2PProvider();
     }
 
+    const mine = _provider;
     try {
-      await _provider.connect(options);
+      await mine.connect(options);
+      if (_provider !== mine) throw new Error('replaced by a newer connection');
     } catch (e) {
       console.error('[SNX-SFU] connect failed:', e.message);
-      _provider = null;
+      try { mine.destroy(); } catch (_) {}      // LIVEKIT-001: no late events from a failed attempt
+      if (_provider === mine) _provider = null;
       throw e;
     }
   },
@@ -879,14 +880,24 @@ class _SnxMediasoupProvider {
    does not block page load.
 ════════════════════════════════════════════════════════════ */
 
-const _LK_SDK_URL = 'https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.esm.mjs';
+// LIVEKIT-001: the LiveKit library is served from this site (lib/, Apache-2.0),
+// not from a CDN, and loaded only when a live opens.
+const _LK_SDK_URL = 'lib/livekit-client.umd.js?v=2.26.3';
 
-// Cached SDK module (loaded once)
 let _lkSdkPromise = null;
 
-async function _loadLkSdk() {
+function _loadLkSdk() {
+  if (window.LivekitClient && window.LivekitClient.Room) return Promise.resolve(window.LivekitClient);
   if (!_lkSdkPromise) {
-    _lkSdkPromise = import(_LK_SDK_URL);
+    _lkSdkPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = _LK_SDK_URL;
+      s.async = true;
+      s.onload  = () => window.LivekitClient && window.LivekitClient.Room
+        ? resolve(window.LivekitClient) : reject(new Error('LiveKit library did not load'));
+      s.onerror = () => reject(new Error('Failed to load the LiveKit library'));
+      document.head.appendChild(s);
+    }).catch(e => { _lkSdkPromise = null; throw e; });
   }
   return _lkSdkPromise;
 }
@@ -922,9 +933,14 @@ class _LiveKitProvider {
 
     const { Room, RoomEvent, Track, ConnectionState } = lk;
 
+    this._roomName = roomName;
     this._room = new Room({
-      // Adaptive stream: automatically adjusts subscription quality
-      adaptiveStream: true,
+      // LIVEKIT-001: off — our own <video> elements play the streams, and
+      // adaptive stream pauses any track not attached through LiveKit.
+      adaptiveStream: false,
+      // LIVEKIT-001: the camera and mic belong to the app (preview, direct
+      // connection, reconnects); LiveKit must never stop them.
+      stopLocalTrackOnUnpublish: false,
       // Dynacast: disable unused layers to save upload bandwidth
       dynacast: true,
       // Audio defaults
@@ -944,6 +960,7 @@ class _LiveKitProvider {
 
     // ── Room lifecycle events ──
     room.on(RoomEvent.Connected, () => {
+      this._wasConnected = true;
       console.log('[SNX-SFU/LiveKit] Connected to room:', roomName);
       this._emit('onConnected', uid);
       this._emit('onConnectionStateChange', 'connected');
@@ -951,7 +968,9 @@ class _LiveKitProvider {
 
     room.on(RoomEvent.Disconnected, (reason) => {
       console.log('[SNX-SFU/LiveKit] Disconnected from room:', roomName, 'reason:', reason);
-      if (!this._destroyed) {
+      // LIVEKIT-001: only a connection that was up reports a drop; a failed
+      // attempt is reported by connect() throwing.
+      if (!this._destroyed && this._wasConnected) {
         this._emit('onDisconnected');
         this._emit('onConnectionStateChange', 'disconnected');
       }
@@ -1049,41 +1068,26 @@ class _LiveKitProvider {
     // not start a second camera capture.  LiveKit's publishTrack() accepts a
     // raw MediaStreamTrack with an explicit source hint.
     const lk = await _loadLkSdk();
-    const { LocalVideoTrack, LocalAudioTrack, Track, createLocalTracks } = lk;
+    const { Track } = lk;
 
+    // LIVEKIT-001: the camera/mic tracks the app already captured are handed
+    // to LiveKit as-is (user-provided), so there is no second capture and
+    // mute/unmute only switches them off and on.
     const videoTracks = stream ? stream.getVideoTracks() : [];
     const audioTracks = stream ? stream.getAudioTracks() : [];
-
-    for (const t of videoTracks) {
-      try {
-        const lvt = new LocalVideoTrack(t, { loggerName: 'snx-video' }, false);
-        await room.localParticipant.publishTrack(lvt, { source: Track.Source.Camera });
-        this._localVidPub = lvt;
-        console.log('[SNX-SFU/LiveKit] video track published');
-      } catch (e) {
-        console.error('[SNX-SFU/LiveKit] publish video track failed:', e.message);
-      }
+    let published = 0;
+    for (const t of videoTracks.slice(0, 1)) {
+      const pub = await room.localParticipant.publishTrack(t, { source: Track.Source.Camera, simulcast: true, name: 'camera' });
+      this._localVidPub = pub && pub.track; published++;
+      if (!t.enabled && this._localVidPub) await this._localVidPub.mute();
     }
-
-    for (const t of audioTracks) {
-      try {
-        const lat = new LocalAudioTrack(t, { loggerName: 'snx-audio' }, false);
-        await room.localParticipant.publishTrack(lat, { source: Track.Source.Microphone });
-        this._localPub = lat;
-        console.log('[SNX-SFU/LiveKit] audio track published');
-      } catch (e) {
-        console.error('[SNX-SFU/LiveKit] publish audio track failed:', e.message);
-      }
+    for (const t of audioTracks.slice(0, 1)) {
+      const pub = await room.localParticipant.publishTrack(t, { source: Track.Source.Microphone, name: 'microphone' });
+      this._localPub = pub && pub.track; published++;
+      if (!t.enabled && this._localPub) await this._localPub.mute();
     }
-
-    // Fallback: if the stream had no tracks, use LiveKit built-in capture
-    if (!videoTracks.length && !audioTracks.length) {
-      console.warn('[SNX-SFU/LiveKit] no tracks in stream — enabling built-in capture');
-      try { await room.localParticipant.setCameraEnabled(true); } catch (_) {}
-      try { await room.localParticipant.setMicrophoneEnabled(true); } catch (_) {}
-    }
-
-    console.log('[SNX-SFU/LiveKit] Local stream published');
+    if (!published) throw new Error('[SNX-SFU/LiveKit] nothing to publish (no camera or microphone track)');
+    console.log('[SNX-SFU/LiveKit] Local stream published (' + published + ' tracks)');
   }
 
   unpublishLocalStream() {
@@ -1099,23 +1103,29 @@ class _LiveKitProvider {
     }
   }
 
+  // LIVEKIT-001: mute the published track itself (others are told it is muted).
   setMicMuted(muted) {
-    const room = this._room;
-    if (!room) return;
-    // Mute/unmute via LiveKit so the server-side track state is correct
-    if (this._localPub) {
-      try { this._localPub.muted = muted; } catch (_) {}
-    }
-    try { room.localParticipant.setMicrophoneEnabled(!muted); } catch (_) {}
+    const t = this._localPub;
+    if (t) { try { (muted ? t.mute() : t.unmute()).catch(() => {}); } catch (_) {} }
   }
 
   setCamMuted(muted) {
-    const room = this._room;
-    if (!room) return;
-    if (this._localVidPub) {
-      try { this._localVidPub.muted = muted; } catch (_) {}
-    }
-    try { room.localParticipant.setCameraEnabled(!muted); } catch (_) {}
+    const t = this._localVidPub;
+    if (t) { try { (muted ? t.mute() : t.unmute()).catch(() => {}); } catch (_) {} }
+  }
+
+  // LIVEKIT-001: the worker checks the caller is the host and ends the
+  // guest's session on LiveKit.
+  async removeGuest(guestUid) {
+    const auth = window._snxAuth;
+    if (!auth || !auth.currentUser || !this._roomName) return;
+    const idToken = await auth.currentUser.getIdToken();
+    const r = await fetch(_WORKER_BASE_SFU + '/snx-live/remove-guest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + idToken },
+      body: JSON.stringify({ roomName: this._roomName, guestUid }),
+    });
+    return r.ok ? r.json().catch(() => ({})) : null;
   }
 
   getRemoteStream(uid) {
@@ -1129,7 +1139,7 @@ class _LiveKitProvider {
   destroy() {
     this._destroyed = true;
     if (this._room) {
-      try { this._room.disconnect(); } catch (_) {}
+      try { this._room.disconnect(false); } catch (_) {}   // false: keep the app's camera/mic running
       this._room = null;
     }
     this._remoteSub.clear();
