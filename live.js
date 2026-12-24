@@ -1437,6 +1437,46 @@ function _vlRender() {
     ? '<div class="snx-vl-more">and ' + (uids.length - shown.length) + ' more</div>' : '');
 }
 
+// REQ-FIX-001: a box's name tag sits at its bottom-left; on phones the
+// bottom box's tag ended up behind the chat bar. Tags that would be covered
+// move to the top of their box (unless the top bar covers that spot too).
+function _fixBoxLabels() {
+  const stage = _getStage();
+  if (!stage) return;
+  const bar = stage.querySelector('.snx-live-chat-input-row');
+  const top = stage.querySelector('.snx-live-top-bar');
+  const br = bar && bar.getBoundingClientRect();
+  const tr = top && top.getBoundingClientRect();
+  const hit = (a, b) => b && b.width && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  stage.querySelectorAll('.snx-box').forEach(box => {
+    const lab = box.querySelector('.snx-box-label');
+    if (!lab) return;
+    const bx = box.getBoundingClientRect(), h = lab.offsetHeight || 16, w = lab.offsetWidth || 60;
+    const atBottom = { left: bx.left + 7, right: bx.left + 7 + w, top: bx.bottom - 5 - h, bottom: bx.bottom - 5 };
+    const atTop    = { left: bx.left + 7, right: bx.left + 7 + w, top: bx.top + 5, bottom: bx.top + 5 + h };
+    const wantTop  = !!(bx.width && hit(atBottom, br) && !hit(atTop, tr));
+    if (box.classList.contains('snx-label-top') !== wantTop) box.classList.toggle('snx-label-top', wantTop);
+  });
+}
+let _fixLabelsTimer = null;
+function _scheduleFixBoxLabels() {
+  if (_fixLabelsTimer) return;
+  _fixLabelsTimer = setTimeout(() => { _fixLabelsTimer = null; try { _fixBoxLabels(); } catch (_) {} }, 120);
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize', _scheduleFixBoxLabels);
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(muts => {
+      for (const m of muts) {
+        const t = m.target;
+        if (m.type === 'attributes' && t && t.classList && t.classList.contains('snx-box')) continue;   // our own tag toggle
+        if (t && t.closest && t.closest('.snx-live-stage')) { _scheduleFixBoxLabels(); return; }
+        for (const n of m.addedNodes || []) if (n.querySelector && (n.matches('.snx-live-stage, .snx-box') || n.querySelector('.snx-box'))) { _scheduleFixBoxLabels(); return; }
+      }
+    }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-boxes', 'class'] });
+  }
+}
+
 function _refreshViewerCount(roomId, db) {
   get(ref(db, 'livePresence/' + roomId)).then(snap => {
     const count = _vlCount(snap.exists() ? snap.val() : {});   // VIEWER-LIST-001: people, not screens
@@ -1472,6 +1512,7 @@ function _openHostStage(user, roomId, title, hostName, localStream, db, camOn, m
   const presCb  = onValue(presRef, (snap) => {
     const count = _vlCount(snap.exists() ? snap.val() : {});
     _vlSet(snap.exists() ? snap.val() : {}, 'snxLiveViewerCount');
+    _hostPruneRequests(roomId, db, snap.exists() ? snap.val() : {});   // REQ-FIX-001
     try { set(ref(db, 'liveRooms/' + roomId + '/viewerCount'), count); } catch (_) {}
   });
 
@@ -2270,6 +2311,8 @@ function _cleanupViewer() {
     try { window.snxSfu.disconnect(); } catch (_) {}
   }
   _S.viewSfuToken = null;
+  // REQ-FIX-001: leaving withdraws a request the host hasn't answered
+  if (_S.viewReq && _S.viewReq.state === 'waiting') _viewerWithdrawRequest('left');
   // Clean up any pending Request-to-Join status listener
   if (_S.viewReqUnsub) { try { _S.viewReqUnsub(); } catch (_) {} _S.viewReqUnsub = null; }
   // Stop guest stage (does NOT recurse — _guestViewerCleanup is called below)
@@ -2843,6 +2886,26 @@ function _attachRequestBtn(roomId, db) {
   stage.appendChild(btn);
 }
 
+/* ── VIEWER: withdraw a waiting request (REQ-FIX-001) ──
+   Used for cancel, the 2-minute timeout, and leaving the live. Deletes the
+   viewer's own request in Firestore and RTDB (the rules allow it), so the
+   host's card disappears and a new request can be sent later. */
+const _REQ_WAIT_MS = 120000;
+async function _viewerWithdrawRequest(why) {
+  const r = _S.viewReq;
+  if (!r || r.state !== 'waiting') return;
+  r.state = 'withdrawn';
+  if (r.timer) clearTimeout(r.timer);
+  if (_S.viewReqUnsub) { try { _S.viewReqUnsub(); } catch (_) {} _S.viewReqUnsub = null; }
+  if (r.btn) { r.btn.dataset.reqPending = ''; r.btn.textContent = '🎙 Request to Join'; r.btn.disabled = false; }
+  console.log('[BoxRequest] withdrawn (' + why + ') — requestId:', r.requestId);
+  const fs = window._snxFirestore, db = _db();
+  const jobs = [];
+  if (fs && fs.deleteDoc && fs.doc && fs.db) jobs.push(fs.deleteDoc(fs.doc(fs.db, 'boxRequests', r.requestId)).catch(() => {}));
+  if (db) jobs.push(remove(ref(db, 'guestRequests/' + r.roomId + '/' + r.uid)).catch(() => {}));
+  await Promise.all(jobs);
+}
+
 /* ── VIEWER: Send a Request-to-Join ── */
 async function _viewerSendRequest(roomId, db, btn) {
   // ── Auth guard ──
@@ -2866,8 +2929,11 @@ async function _viewerSendRequest(roomId, db, btn) {
 
   // ── Duplicate-tap guard ──
   if (btn.dataset.reqPending === 'true') {
-    console.log('[BoxRequest] Request already pending — ignoring tap.');
-    if (typeof toastNotification === 'function') toastNotification('⏳ Your request is already pending…');
+    // REQ-FIX-001: tapping "Waiting for Host…" cancels the request.
+    if (_S.viewReq && _S.viewReq.state === 'waiting') {
+      await _viewerWithdrawRequest('cancelled');
+      if (typeof toastNotification === 'function') toastNotification('Request cancelled.');
+    } else if (typeof toastNotification === 'function') toastNotification('⏳ Your request is already pending…');
     return;
   }
 
@@ -2906,6 +2972,14 @@ async function _viewerSendRequest(roomId, db, btn) {
   btn.dataset.reqPending = 'true';
   btn.textContent = '⏳ Requesting…';
   btn.disabled = true;
+
+  // REQ-FIX-001: a request from earlier (host never answered, the viewer left
+  // and came back, the app restarted) blocked every new one — the rules let
+  // only the host change an existing request, so the new write was refused
+  // as "Permission denied". The viewer may delete their own request, so
+  // clear any old one first. (Fails harmlessly when there is none.)
+  try { await fs.deleteDoc(fs.doc(fs.db, 'boxRequests', requestId)); } catch (_) {}
+  try { await remove(ref(db, 'guestRequests/' + roomId + '/' + user.uid)); } catch (_) {}
 
   // ── Write to Firestore boxRequests (primary — host notification) ──
   try {
@@ -2949,8 +3023,17 @@ async function _viewerSendRequest(roomId, db, btn) {
   }
 
   // ── Update button to WAITING state ──
-  btn.textContent = '⏳ Waiting for Host…';
+  btn.textContent = '⏳ Waiting for Host… (tap to cancel)';
+  btn.disabled = false;                   // REQ-FIX-001: tappable, to cancel
   if (typeof toastNotification === 'function') toastNotification('📺 Request sent to host!');
+  // REQ-FIX-001: remembered so it can be cancelled, timed out, or withdrawn
+  // when the viewer leaves. No answer within 2 minutes → withdrawn.
+  if (_S.viewReq && _S.viewReq.timer) clearTimeout(_S.viewReq.timer);
+  _S.viewReq = { roomId, requestId, uid: user.uid, btn, state: 'waiting', timer: setTimeout(async () => {
+    if (!_S.viewReq || _S.viewReq.requestId !== requestId || _S.viewReq.state !== 'waiting') return;
+    await _viewerWithdrawRequest('timeout');
+    if (typeof toastNotification === 'function') toastNotification('⌛ The host didn\'t answer. You can ask again.');
+  }, Number(window.__snxReqWaitMs) || _REQ_WAIT_MS) };
 
   // ── Watch Firestore boxRequest status for host response ──
   if (_S.viewReqUnsub) { try { _S.viewReqUnsub(); } catch (_) {} _S.viewReqUnsub = null; }
@@ -2968,6 +3051,10 @@ async function _viewerSendRequest(roomId, db, btn) {
     if (answered || !status || status === 'pending') return;
     answered = true;
     stopWatching();
+    if (_S.viewReq && _S.viewReq.requestId === requestId) {   // REQ-FIX-001
+      if (_S.viewReq.timer) clearTimeout(_S.viewReq.timer);
+      _S.viewReq.state = status === 'accepted' ? 'accepted' : 'done';
+    }
     console.log('[BoxRequest] Viewer status update:', status, '(' + source + ')');
     if (status === 'accepted') {
       btn.textContent = '✅ Request Accepted!';
@@ -3001,6 +3088,38 @@ async function _viewerSendRequest(roomId, db, btn) {
 /* ═══════════════════════════════════════════════════════════
    HOST: Request listener — watches for pending viewer requests
    ═══════════════════════════════════════════════════════════ */
+// REQ-FIX-001: remove a request card (request withdrawn, or the viewer left).
+function _hostDropRequestCard(uid) {
+  if (_S.hostShownReqs) _S.hostShownReqs.delete(uid);
+  const q = _el('snxLiveReqQueue');
+  const card = q && q.querySelector('.snx-req-card[data-uid="' + (window.CSS && CSS.escape ? CSS.escape(uid) : uid) + '"]');
+  if (card) card.remove();
+}
+// REQ-FIX-001: requests from viewers who are no longer watching (their app
+// closed without withdrawing) are cleared by the host, so the card goes away
+// and that viewer can ask again later. Viewers get 15 s of grace.
+const _hostReqAbsentSince = new Map();
+function _hostPruneRequests(roomId, db, pres) {
+  if (!_S.hostShownReqs || !_S.hostShownReqs.size) { _hostReqAbsentSince.clear(); return; }
+  const watching = new Set(_vlUids(pres));
+  const now = Date.now();
+  for (const uid of [..._S.hostShownReqs]) {
+    if (watching.has(uid)) { _hostReqAbsentSince.delete(uid); continue; }
+    if (!_hostReqAbsentSince.has(uid)) {
+      _hostReqAbsentSince.set(uid, now);
+      setTimeout(() => _hostPruneRequests(roomId, db, _vl.pres), 15500);
+      continue;
+    }
+    if (now - _hostReqAbsentSince.get(uid) < 15000) continue;
+    _hostReqAbsentSince.delete(uid);
+    _hostDropRequestCard(uid);
+    const fs = window._snxFirestore;
+    if (fs && fs.deleteDoc && fs.doc && fs.db) fs.deleteDoc(fs.doc(fs.db, 'boxRequests', roomId + '_' + uid)).catch(() => {});
+    remove(ref(db, 'guestRequests/' + roomId + '/' + uid)).catch(() => {});
+    console.log('[BoxRequest] viewer left — request cleared:', uid);
+  }
+}
+
 function _startHostRequestListener(roomId, hostUid, db) {
   // Stop any previous listener
   if (_S.hostReqUnsub) { try { _S.hostReqUnsub(); } catch (_) {} _S.hostReqUnsub = null; }
@@ -3019,6 +3138,11 @@ function _startHostRequestListener(roomId, hostUid, db) {
 
     const fsUnsub = fs.onSnapshot(fsQuery, snap => {
       snap.docChanges().forEach(change => {
+        if (change.type === 'removed') {        // REQ-FIX-001: withdrawn / answered
+          const gone = (change.doc.data() || {}).viewerId;
+          if (gone) _hostDropRequestCard(gone);
+          return;
+        }
         if (change.type !== 'added') return;
         const d = change.doc.data();
         const viewerUid = d.viewerId;
@@ -3072,6 +3196,10 @@ function _startHostRequestListener(roomId, hostUid, db) {
     console.warn('[BoxRequest] Firestore unavailable — using RTDB fallback for host request listener');
     const rtdbReqRef = ref(db, 'guestRequests/' + roomId);
     const rtdbCb = onValue(rtdbReqRef, snap => {
+      // REQ-FIX-001: drop cards whose request was withdrawn
+      const pendingNow = new Set();
+      if (snap.exists()) snap.forEach(c => { const r = c.val(); if (r && r.status === 'pending' && r.uid) pendingNow.add(r.uid); });
+      for (const uid of [...(_S.hostShownReqs || [])]) if (!pendingNow.has(uid)) _hostDropRequestCard(uid);
       if (!snap.exists()) return;
       snap.forEach(child => {
         const req = child.val();
