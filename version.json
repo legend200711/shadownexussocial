@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-LIVE-RELAY-001",
-  "swVersion": "v122",
+  "buildId": "SNS-2026-LIVE-RECONNECT-001",
+  "swVersion": "v123",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-LIVE-RELAY-001: Live viewers now ask for relay (TURN) servers too, like the host and guests, so they can watch from mobile data once the site's own relay server is set up. Without one, it works as before."
+  "note": "SNS-2026-LIVE-RECONNECT-001: A short network drop on the host's phone no longer ends the live for everyone: the live is restored when the host reconnects, and viewers wait 20 s before leaving. Lives now record their real end time."
 }

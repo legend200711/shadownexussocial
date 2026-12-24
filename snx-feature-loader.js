@@ -109,12 +109,12 @@
     // and the dead GO LIVE button on physical devices.
     live: {
       label: 'LIVE',
-      css:  ['live.css?v=SNS-2026-LIVE-RELAY-001'],
+      css:  ['live.css?v=SNS-2026-LIVE-RECONNECT-001'],
       scripts: [
         'snx-sfu.js'
       ],
       esModules: [
-        'live.js?v=SNS-2026-LIVE-RELAY-001'
+        'live.js?v=SNS-2026-LIVE-RECONNECT-001'
       ],
       init: null
     },
@@ -421,7 +421,7 @@
           _loadCSS('snx-radio.css?v=SNS-2026-RADIO-PAGE-001').catch(function () {});
         }
         if (_getState('live') === 'idle') {
-          _loadCSS('live.css?v=SNS-2026-LIVE-RELAY-001').catch(function () {});
+          _loadCSS('live.css?v=SNS-2026-LIVE-RECONNECT-001').catch(function () {});
         }
       });
     }

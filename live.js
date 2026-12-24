@@ -105,6 +105,7 @@
 import {
   ref, set, get, update, remove, push,
   onValue, off, onDisconnect, query, limitToLast, orderByChild, equalTo,
+  serverTimestamp,
 } from 'https://www.gstatic.com/firebasejs/12.18.0/firebase-database.js';
 
 /* ══════════════════════════════════════════════════════════
@@ -1006,7 +1007,8 @@ async function _endAbandonedRooms(userId, db) {
       try {
         await update(ref(db, 'liveRooms/' + r.roomId), {
           status: 'ended',
-          endedAt: Date.now(),
+          endedAt: serverTimestamp(),
+          endReason: 'host',
         });
       } catch (_) {}
       try { await remove(ref(db, 'liveSignaling/' + r.roomId)); } catch (_) {}
@@ -1057,9 +1059,13 @@ async function _startLive(user, localStream, title, facingMode, camOn, micOn) {
   _log('Room created: ' + roomId + ' sessionId: ' + sessionId);
   _hLog('room-created', 'roomId=' + roomId);
 
-  onDisconnect(ref(db, 'liveRooms/' + roomId + '/status')).set('ended');
-  onDisconnect(ref(db, 'liveRooms/' + roomId + '/endedAt')).set(Date.now());
-  onDisconnect(ref(db, 'liveRooms/' + roomId + '/lastHeartbeat')).set(0);
+  // LIVE-RECONNECT-001: if the host's connection drops, the database marks
+  // the live ended (reason 'disconnect', at the server's time — it used to
+  // record the start time). When the host's phone reconnects, the live is
+  // marked live again and the drop handler re-armed; viewers wait 20 s
+  // before leaving on a 'disconnect' end, so a short network blip no longer
+  // ends the live for everyone.
+  _hostWatchConnection(db, roomId);
 
   _S.hostRoomId     = roomId;
   _S.hostSessionId  = sessionId;
@@ -1463,7 +1469,46 @@ function _buildHostStageHTML(hostName, title, camOn, micOn) {
 /* ══════════════════════════════════════════════════════════
    STAGE 8 — END LIVE (host)
 ════════════════════════════════════════════════════════════ */
+// LIVE-RECONNECT-001 — see the note where the room is created.
+let _hostEnding = false;
+function _hostArmDisconnect(db, roomId) {
+  return onDisconnect(ref(db, 'liveRooms/' + roomId)).update({
+    status: 'ended', endedAt: serverTimestamp(), lastHeartbeat: 0, endReason: 'disconnect',
+  });
+}
+function _hostWatchConnection(db, roomId) {
+  if (_S.hostConnUnsub) { try { _S.hostConnUnsub(); } catch (_) {} }
+  _hostEnding = false;
+  _hostArmDisconnect(db, roomId).catch(e => _hErr('arm-disconnect', e, 'liveRooms/' + roomId, roomId));
+  let wasOffline = false;
+  const connRef = ref(db, '.info/connected');
+  const connCb  = onValue(connRef, async (snap) => {
+    if (snap.val() !== true) { wasOffline = true; return; }
+    if (!wasOffline) return;                         // first "connected" — nothing to undo
+    wasOffline = false;
+    if (_hostEnding || _S.hostRoomId !== roomId) return;
+    try {
+      await _hostArmDisconnect(db, roomId);
+      const st = await get(ref(db, 'liveRooms/' + roomId + '/status'));
+      if (_hostEnding || _S.hostRoomId !== roomId) return;
+      if (st.val() !== 'live') {
+        await update(ref(db, 'liveRooms/' + roomId), {
+          status: 'live', endedAt: null, endReason: null, lastHeartbeat: Date.now(),
+        });
+        _log('Reconnected — live restored: ' + roomId);
+      }
+    } catch (e) { _hErr('reconnect-restore', e, 'liveRooms/' + roomId, roomId); }
+  });
+  _S.hostConnUnsub = () => off(connRef, 'value', connCb);
+}
+function _hostStopWatchingConnection(db, roomId) {
+  _hostEnding = true;
+  if (_S.hostConnUnsub) { try { _S.hostConnUnsub(); } catch (_) {} _S.hostConnUnsub = null; }
+  try { onDisconnect(ref(db, 'liveRooms/' + roomId)).cancel().catch(() => {}); } catch (_) {}
+}
+
 async function _endLive(user, roomId, db, presRef, presCb) {
+  _hostStopWatchingConnection(db, roomId);   // LIVE-RECONNECT-001
   if (_S.hostEnded) return;
   _S.hostEnded = true;
   _log('Ending live: ' + roomId);
@@ -1497,8 +1542,9 @@ async function _endLive(user, roomId, db, presRef, presCb) {
   try {
     await update(ref(db, 'liveRooms/' + roomId), {
       status: 'ended',
-      endedAt: Date.now(),
+      endedAt: serverTimestamp(),
       lastHeartbeat: 0,
+      endReason: 'host',        // LIVE-RECONNECT-001: viewers leave at once
     });
   }
   catch (e) { _hErr('end-markEnded', e, 'liveRooms/' + roomId, roomId); }
@@ -1961,10 +2007,34 @@ async function _openViewerScreen(roomId) {
 
   // ── Room status — host may end Live ──
   const statusRef = ref(db, 'liveRooms/' + roomId + '/status');
-  const statusCb  = onValue(statusRef, (s) => {
-    if (s.exists() && s.val() === 'ended') _onViewerHostEnded();
+  // LIVE-RECONNECT-001: an end caused by the host's connection dropping
+  // ('disconnect') waits 20 s for the host to come back; any other end
+  // (End button, or an older app that sets no reason) closes at once.
+  let endGrace = null;
+  const statusCb  = onValue(statusRef, async (s) => {
+    const st = s.exists() ? s.val() : null;
+    if (st === 'live') {
+      if (endGrace) {
+        clearTimeout(endGrace); endGrace = null;
+        _vLog('host-reconnected', 'roomId=' + roomId);
+        if (typeof toastNotification === 'function') toastNotification('✅ The host is back.');
+      }
+      return;
+    }
+    if (st !== 'ended' || endGrace) return;
+    let reason = null;
+    try { reason = (await get(ref(db, 'liveRooms/' + roomId + '/endReason'))).val(); } catch (_) {}
+    if (reason !== 'disconnect') { _onViewerHostEnded(); return; }
+    _vLog('host-connection-lost', 'roomId=' + roomId + ' — waiting 20 s');
+    if (typeof toastNotification === 'function') toastNotification('📶 The host lost connection — waiting for them to come back…');
+    endGrace = setTimeout(async () => {
+      endGrace = null;
+      let back = false;
+      try { back = (await get(statusRef)).val() === 'live'; } catch (_) {}
+      if (!back) _onViewerHostEnded();
+    }, 20000);
   });
-  _S.viewUnsubs.push(() => off(statusRef, 'value', statusCb));
+  _S.viewUnsubs.push(() => { off(statusRef, 'value', statusCb); if (endGrace) { clearTimeout(endGrace); endGrace = null; } });
 
   _initChat(user, roomId, db, false, (unsub) => {
     _S.viewUnsubs.push(unsub);
