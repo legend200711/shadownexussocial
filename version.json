@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-UNARCHIVE-001",
-  "swVersion": "v131",
+  "buildId": "SNS-2026-PUSHPWA-001",
+  "swVersion": "v132",
   "deployedAt": "2026-10-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-UNARCHIVE-001: Archived chats can be found and brought back. The Inbox filter button now cycles All, Unread, Pinned and Archived; long-press an archived chat for Unarchive; sending a message in an archived chat also moves it back."
+  "note": "SNS-2026-PUSHPWA-001: Push notifications in the home-screen app. Push sign-up now uses the app's own service worker (sw.js) instead of swapping in firebase-messaging-sw.js, and the app no longer asks for permission by itself (iOS ignores that); a 'Turn on notifications' card asks from a tap instead. In an iPhone Safari tab the card explains Add to Home Screen."
 }
