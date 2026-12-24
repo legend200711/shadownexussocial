@@ -200,7 +200,7 @@ async function _fetchTurnConfigNow() {
     // Accept all entries (STUN + TURN) from our own coturn server
     window.__snxTurnConfig = servers;
     _turnFetchedAt = Date.now();
-    _log('TURN: configured — ' + servers.length + ' ICE server(s) (' + (data.provider || 'coturn') + ')');
+    _log('TURN: configured — ' + servers.length + ' ICE server(s) from self-hosted coturn');
   } catch (e) {
     _log('TURN: fetch failed (' + e.message + ') — STUN-only fallback');
   }

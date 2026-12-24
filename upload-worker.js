@@ -348,63 +348,11 @@ async function handleSnxLiveRemoveGuest(request, env, cors, sec) {
 // The coturn config must have:  use-auth-secret=yes
 //                               static-auth-secret=<SNX_TURN_SECRET value>
 // Returns: { iceServers: [{ urls, username, credential }] }
-// LIVE-RELAY-001 — Cloudflare Realtime TURN credentials (relay for viewers on
-// networks where a direct connection fails). Secrets: CF_TURN_KEY_ID and
-// CF_TURN_KEY_TOKEN (the TURN key's API token). Short-lived: 6 h, per user.
-// Rate-limited per user per isolate. Returns null on any failure.
-const CF_TURN_TTL = 6 * 3600;
-const _cfTurnRate = new Map();   // uid → [timestamps]
-async function _cfTurnIceServers(env, uid) {
-  const now = Date.now();
-  const arr = (_cfTurnRate.get(uid) || []).filter(t => now - t < 60000);
-  if (arr.length >= 20) return null;
-  arr.push(now); _cfTurnRate.set(uid, arr);
-  if (_cfTurnRate.size > 5000) _cfTurnRate.clear();
-  try {
-    const res = await fetch('https://rtc.live.cloudflare.com/v1/turn/keys/' + encodeURIComponent(env.CF_TURN_KEY_ID) + '/credentials/generate-ice-servers', {
-      method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + env.CF_TURN_KEY_TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ttl: CF_TURN_TTL, customIdentifier: String(uid).slice(0, 64) }),
-    });
-    if (!res.ok) { console.warn('[SNX-TURN] Cloudflare TURN returned', res.status); return null; }
-    const data = await res.json().catch(() => null);
-    let list = data && data.iceServers;
-    if (list && !Array.isArray(list)) list = [list];
-    if (!Array.isArray(list) || !list.length) return null;
-    // Port 53 URLs are blocked by browsers (Firefox) and slow ICE down; drop them.
-    const out = [];
-    for (const e of list) {
-      if (!e || !e.urls) continue;
-      const urls = (Array.isArray(e.urls) ? e.urls : [e.urls]).filter(u => typeof u === 'string' && !/:53(\?|$)/.test(u));
-      if (!urls.length) continue;
-      const entry = { urls };
-      if (e.username)   entry.username   = String(e.username);
-      if (e.credential) entry.credential = String(e.credential);
-      out.push(entry);
-    }
-    if (!out.some(e => e.urls.some(u => /^turns?:/.test(u)) && e.username && e.credential)) return null;
-    return { iceServers: out, ttl: CF_TURN_TTL };
-  } catch (e) {
-    console.warn('[SNX-TURN] Cloudflare TURN failed:', e && e.message);
-    return null;
-  }
-}
-
 async function handleSnxLiveTurn(request, env, cors, sec) {
   let uid;
   try { uid = await _requireAuth(request, env); } catch (e) {
     return new Response(JSON.stringify({ error: e.message }),
       { status: e.status || 401, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json' }) });
-  }
-
-  // LIVE-RELAY-001: Cloudflare Realtime TURN, when its key is set. Falls back
-  // to self-hosted coturn below, then to STUN-only (empty list).
-  if (env.CF_TURN_KEY_ID && env.CF_TURN_KEY_TOKEN) {
-    const cf = await _cfTurnIceServers(env, uid);
-    if (cf) {
-      return new Response(JSON.stringify({ iceServers: cf.iceServers, provider: 'cloudflare', ttl: cf.ttl }),
-        { status: 200, headers: mergeHeaders(cors, sec, { 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=0' }) });
-    }
   }
 
   const turnSecret = env.SNX_TURN_SECRET;
@@ -424,10 +372,11 @@ async function handleSnxLiveTurn(request, env, cors, sec) {
   const timestamp = Math.floor(Date.now() / 1000) + ttl;
   const username  = timestamp + ':' + uid;
 
-  // HMAC-SHA256(username, turnSecret) → base64
+  // HMAC-SHA1(username, turnSecret) → base64. coturn's time-limited (REST API)
+  // credentials are SHA-1; SHA-256 passwords are rejected (LIVE-RELAY-001).
   const enc = new TextEncoder();
   const key  = await crypto.subtle.importKey(
-    'raw', enc.encode(turnSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+    'raw', enc.encode(turnSecret), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']
   );
   const sigBuf    = await crypto.subtle.sign('HMAC', key, enc.encode(username));
   const credential = btoa(String.fromCharCode(...new Uint8Array(sigBuf)));
