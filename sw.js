@@ -38,8 +38,8 @@
  *   v100
  */
 
-const CACHE_VERSION = 'v136';
-const BUILD_ID      = 'SNS-2026-GLITCH-FIX-001';
+const CACHE_VERSION = 'v137';
+const BUILD_ID      = 'SNS-2026-CLEANUP-001';
 const CACHE_NAME    = `shadow-nexus-${CACHE_VERSION}`;
 const MEDIA_CACHE   = `shadow-nexus-media-${CACHE_VERSION}`;
 

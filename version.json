@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-GLITCH-FIX-001",
-  "swVersion": "v136",
+  "buildId": "SNS-2026-CLEANUP-001",
+  "swVersion": "v137",
   "deployedAt": "2026-12-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-GLITCH-FIX-001: Fixes from a site scan: Friends page loads when opened, family invite search, Hollow Archives for guests, and buttons that broke on names with apostrophes."
+  "note": "SNS-2026-CLEANUP-001: Removed old backups, unused scripts and a hidden retired page. No feature changes."
 }
