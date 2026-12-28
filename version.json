@@ -1,7 +1,7 @@
 {
-  "buildId": "SNS-2026-PUSHPWA-001",
-  "swVersion": "v132",
-  "deployedAt": "2026-10-28T00:00:00Z",
+  "buildId": "SNS-2026-NOTIF-FIX-001",
+  "swVersion": "v133",
+  "deployedAt": "2026-12-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
   "nexusVersion": "1.1.0",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-PUSHPWA-001: Push notifications in the home-screen app. Push sign-up now uses the app's own service worker (sw.js) instead of swapping in firebase-messaging-sw.js, and the app no longer asks for permission by itself (iOS ignores that); a 'Turn on notifications' card asks from a tap instead. In an iPhone Safari tab the card explains Add to Home Screen."
+  "note": "SNS-2026-NOTIF-FIX-001: Notification fixes. Newest first; message notifications with apostrophes open; game challenges and admin panel announcements are delivered; mentions, tags and lives open the right place; logging out stops alerts to that device."
 }
