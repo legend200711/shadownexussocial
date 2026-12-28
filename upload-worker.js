@@ -3001,7 +3001,7 @@ async function handlePushNotify(request, env, cors, sec) {
 
     const [uDoc, aDoc] = await Promise.all([_adminGet(gTok, 'users/' + targetUid), _adminGet(gTok, 'users/' + caller)]);
     const actor = (aDoc && aDoc.data) || {};
-    const privileged = actor.role === 'founder' || actor.role === 'moderator' || actor.role === 'admin';
+    const privileged = actor.role === 'founder' || actor.role === 'moderator' || actor.role === 'administrator' || actor.role === 'admin';
     if (!privileged && !_pushRateOk('n:' + caller, PUSH_RATE_PER_MIN)) return _pushJson({ error: 'Too many pushes — slow down' }, 429, cors, sec);
     if (!uDoc) return _pushJson({ ok: true, sent: 0, skipped: 'no-user' }, 200, cors, sec);
     const user = uDoc.data;

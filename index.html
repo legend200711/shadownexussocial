@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-PUSHPWA-001">
+<meta name="snx-commit" content="SNS-2026-NOTIF-FIX-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -13098,6 +13098,18 @@ body.arcade-fs-ios body::after { display:none !important; }
       window._snxGuestName = '';
       window.guestDisplayName = '';
 
+      // ── Step 3b: stop sending this account's alerts to this device ──
+      // Needs the signed-in session, so it runs before signOut; capped at 1.5 s
+      // so a bad connection never blocks logging out.
+      if (currentUser && fcmToken) {
+          const _tok = fcmToken; fcmToken = null;
+          const _uid = currentUser.uid;
+          await Promise.race([
+              updateDoc(_snxPrivRef(_uid, 'account'), { fcmTokens: arrayRemove(_tok) }).catch(() => {}),
+              new Promise(res => setTimeout(res, 1500)),
+          ]);
+      }
+
       // ── Step 4: THE CANONICAL SIGN-OUT — must always run ──
       // This is on the SNS / horr-a08f4 auth instance only.
       // onAuthStateChanged(null) will handle all remaining UI teardown.
@@ -15318,6 +15330,9 @@ body.arcade-fs-ios body::after { display:none !important; }
       }
   }
 
+  // The arcade and admin panel live in other <script> blocks and need this too
+  window.pushNotification = pushNotification;
+
   window.processPostReaction = async (postId, type, element) => {
       if (!currentUser) { toastNotification("You must be logged in to react."); return; }
       const ref = doc(db, "posts", postId);
@@ -16247,24 +16262,28 @@ body.arcade-fs-ios body::after { display:none !important; }
           _notifUnsubscribe = onSnapshot(_nq, (snap) => {
               console.log('[SNS-NOTIFY] snapshot docs:', snap.size);
               // Map Firestore docs → renderer-compatible notification objects
+              // NOTIF-FIX-001: these values go into inline handlers / style attributes
+              // and any member can create a notification, so allow only safe characters.
+              const _id  = v => String(v || '').replace(/[^A-Za-z0-9_-]/g, '');
+              const _url = v => String(v || '').replace(/["'()<>\\\s]/g, c => '%' + c.charCodeAt(0).toString(16).padStart(2, '0'));
               const list = snap.docs.map(d => {
                   const data = d.data();
                   return {
                       // Stable ID from Firestore doc
-                      id:          d.id,
+                      id:          _id(d.id),
                       // Renderer fields (keep exact names renderNotifications() expects)
                       type:        data.type        || 'system',
-                      fromUid:     data.fromUid     || data.actorUid || '',
+                      fromUid:     _id(data.fromUid || data.actorUid),
                       fromName:    data.fromName    || '',
-                      fromAvatar:  data.fromAvatar  || '',
+                      fromAvatar:  _url(data.fromAvatar),
                       read:        data.read        || false,
                       // Timestamp: prefer Firestore serverTimestamp, fall back to local ts
                       ts:          data.createdAt?.toMillis ? data.createdAt.toMillis() : (data.ts || Date.now()),
                       // Type-specific fields
-                      postId:      data.postId      || '',
+                      postId:      _id(data.postId),
                       commentText: data.commentText || '',
                       preview:     data.preview     || '',
-                      roomId:      data.roomId      || '',
+                      roomId:      _id(data.roomId),
                       roomTitle:   data.roomTitle   || '',
                       body:        data.body        || data.text || '',
                       message:     data.message     || '',
@@ -16313,7 +16332,7 @@ body.arcade-fs-ios body::after { display:none !important; }
       if (_bMsg) { if (_unreadMsg > 0) { _bMsg.textContent = _unreadMsg > 99 ? '99+' : _unreadMsg; _bMsg.style.display = 'inline-flex'; } else _bMsg.style.display = 'none'; }
 
       // Apply filter
-      const _activityTypes = new Set(['like','comment','repost','mention','tag','wallPost','announcement']);
+      const _activityTypes = new Set(['like','comment','reply','repost','mention','tag','wallPost','announcement']);
       const _socialTypes   = new Set(['friendRequest','friendAccepted','familyInvite','familyAccepted','familyDeclined','follow','game_challenge']);
       const _systemTypes   = new Set(['system']);
       const filtered = list.filter(n => {
@@ -16339,8 +16358,9 @@ body.arcade-fs-ios body::after { display:none !important; }
           return;
       }
       box.innerHTML = '';
-      // Reverse to show newest first; use stable notification ID (n.id) for all destructive ops
-      [...filtered].reverse().forEach((n) => {
+      // The list is already newest-first (orderBy createdAt desc) — do not reverse it.
+      // Use the stable notification ID (n.id) for all destructive ops.
+      filtered.forEach((n) => {
           const nid = n.id || ''; // stable ID for delete/read — never use array index for mutations
           const item = document.createElement('div');
           const isMsg = n.type === 'message';
@@ -16386,6 +16406,10 @@ body.arcade-fs-ios body::after { display:none !important; }
               icon = '💬';
               text = `<b>${escFeed(n.fromName)}</b> commented: <i>"${escFeed(n.commentText || '')}"</i>`;
               navFn = n.postId ? `snxOpenPost('${n.postId}')` : `navTo('feed')`;
+          } else if (n.type === 'reply') {
+              icon = '↩️';
+              text = `<b>${escFeed(n.fromName)}</b> replied to your comment.`;
+              navFn = n.postId ? `snxOpenPost('${n.postId}')` : `navTo('feed')`;
           } else if (n.type === 'follow') {
               icon = '👤';
               text = `<b>${escFeed(n.fromName)}</b> started following you.`;
@@ -16405,12 +16429,12 @@ body.arcade-fs-ios body::after { display:none !important; }
                   actHtml = `<div class="notif-msg-preview" style="font-style:italic;color:#6a8faa;">(Message deleted)</div>`;
               }
               actHtml += `<div class="notif-actions" style="margin-top:6px;">
-                  <button class="btn-accept" style="font-size:11px;" onclick="event.stopPropagation();snxMsgNotifOpen('${n.fromUid}','${escFeed(n.fromName)}','${n.fromAvatar||''}','${escFeed(_previewText)}','${nid}')">💬 Reply</button>
+                  <button class="btn-accept" style="font-size:11px;" onclick="event.stopPropagation();snxMsgNotifOpenById('${nid}')">💬 Reply</button>
                   <button class="notif-mark-all" style="font-size:11px;" onclick="event.stopPropagation();markNotifById('${nid}')">✓ Read</button>
                   <button class="btn-decline" style="font-size:11px;" onclick="event.stopPropagation();deleteNotifById('${nid}')">🗑</button>
               </div>`;
               // Tap the item row itself → open message detail modal
-              navFn = `snxMsgNotifOpen('${n.fromUid}','${escFeed(n.fromName)}','${n.fromAvatar||''}','${escFeed(_previewText)}','${nid}')`;
+              navFn = `snxMsgNotifOpenById('${nid}')`;
           } else if (n.type === 'wallPost') {
               icon = '📝';
               text = `<b>${escFeed(n.fromName)}</b> posted on your wall.`;
@@ -16418,14 +16442,14 @@ body.arcade-fs-ios body::after { display:none !important; }
           } else if (n.type === 'mention') {
               icon = '@';
               text = `<b>${escFeed(n.fromName)}</b> mentioned you in a post.`;
-              navFn = `navTo('feed')`;
+              navFn = n.postId ? `snxOpenPost('${n.postId}')` : `navTo('feed')`;
           } else if (n.type === 'tag') {
               icon = '🏷️';
               text = `<b>${escFeed(n.fromName)}</b> tagged you in a post.`;
               actHtml = `<div class="notif-actions">
                   <button class="btn-decline" style="font-size:11px;" onclick="event.stopPropagation();if(confirm('Remove yourself from this tag?'))window.snxRemoveTag('${n.postId||''}','${n.fromUid||''}');markNotifById('${nid}')">✕ Remove Tag</button>
               </div>`;
-              navFn = `navTo('feed')`;
+              navFn = n.postId ? `snxOpenPost('${n.postId}')` : `navTo('feed')`;
           } else if (n.type === 'game_challenge') {
                icon = '🕹️';
                text = `<b>${escFeed(n.fromName)}</b> challenged you to <b>${escFeed(n.game||'a game')}</b>!`;
@@ -16437,7 +16461,7 @@ body.arcade-fs-ios body::after { display:none !important; }
               icon = '🔴';
               text = `<b>${escFeed(n.fromName)}</b> was live`;
               actHtml = `<div class="notif-actions" style="margin-top:6px;"><button class="notif-mark-all" style="font-size:11px;" onclick="event.stopPropagation();markNotifById('${nid}')">✓ Dismiss</button></div>`;
-              navFn = ``;
+              navFn = n.roomId ? `_snxOpenLiveRoom('${n.roomId}')` : ``;
           } else if (n.type === 'announcement') {
               icon = '📢';
               text = `<b>Admin</b>: ${escFeed(n.body || 'New announcement')}`;
@@ -16448,7 +16472,8 @@ body.arcade-fs-ios body::after { display:none !important; }
               navFn = `navTo('notificationsPage')`;
           }
 
-         if (!text) return; // skip unknown types
+          // Unknown types still count in the badge, so always show them
+          if (!text) text = escFeed(n.body || n.message || 'You have a new notification');
 
           // Message notifications show a real sender avatar instead of an icon
           if (n.type === 'message' && n.fromAvatar) {
@@ -16561,9 +16586,12 @@ body.arcade-fs-ios body::after { display:none !important; }
       try {
           const _snap = await getDocs(query(collection(db, 'notifications', currentUser.uid, 'items'), where('read', '==', false)));
           if (_snap.empty) return;
-          const _batch = writeBatch(db);
-          _snap.docs.forEach(d => _batch.update(d.ref, { read: true }));
-          await _batch.commit();
+          // Firestore allows at most 500 writes per batch
+          for (let i = 0; i < _snap.docs.length; i += 450) {
+              const _batch = writeBatch(db);
+              _snap.docs.slice(i, i + 450).forEach(d => _batch.update(d.ref, { read: true }));
+              await _batch.commit();
+          }
           toastNotification("All notifications marked as read.");
           console.log('[SNS-NOTIFY] marked-all-read count:', _snap.size);
       } catch(e) {
@@ -16577,9 +16605,9 @@ body.arcade-fs-ios body::after { display:none !important; }
       if (!ok) return;
       try {
           const _snap = await getDocs(query(collection(db, 'notifications', currentUser.uid, 'items')));
-          if (!_snap.empty) {
+          for (let i = 0; i < _snap.docs.length; i += 450) {
               const _batch = writeBatch(db);
-              _snap.docs.forEach(d => _batch.delete(d.ref));
+              _snap.docs.slice(i, i + 450).forEach(d => _batch.delete(d.ref));
               await _batch.commit();
           }
           window._lastNotifList = [];
@@ -16613,6 +16641,13 @@ body.arcade-fs-ios body::after { display:none !important; }
   let _mnNotifId   = '';   // stable notification ID
    let _mnFromUid   = '';   // sender UID
    let _mnFromName  = '';   // sender display name
+
+   // NOTIF-FIX-001: look the notification up by ID. Passing the name and preview
+   // through an inline handler broke whenever they contained an apostrophe.
+   window.snxMsgNotifOpenById = function(nid) {
+       const n = (window._lastNotifList || []).find(x => x.id === nid);
+       if (n) window.snxMsgNotifOpen(n.fromUid, n.fromName, n.fromAvatar, n.preview, n.id);
+   };
 
    window.snxMsgNotifOpen = function(fromUid, fromName, fromAvatar, preview, notifId) {
        _mnFromUid  = fromUid;
@@ -24048,6 +24083,8 @@ window.requestPushPermission = async function() {
     if (Notification.permission === 'granted') {
         if (lbl) lbl.textContent = '✅ Enabled — notifications are on';
         if (btn) btn.style.display = 'none';
+        // Permission alone is not enough — make sure this device is registered
+        if (typeof window._snxInitPush === 'function') window._snxInitPush();
         return;
     }
     // PUSH-PWA-001: same path as the "Turn on notifications" card
@@ -26807,15 +26844,11 @@ function _supportStopCanvas() {
               if (d.id === window._snxCurrentUser?.uid) return;
               // Route through canonical notification subcollection
               batch_promises.push(
-                  addDoc(collection(db, 'notifications', d.id, 'items'), {
-                      recipientUid: d.id,
-                      actorUid: window._snxCurrentUser?.uid || '',
+                  window.pushNotification(d.id, {
                       type: 'announcement',
-                      body: '📢 ' + text.slice(0,100),
+                      fromUid: window._snxCurrentUser?.uid || '',
                       fromName: 'Shadow Nexus Social Admin',
-                      fromAvatar: '',
-                      read: false,
-                      createdAt: serverTimestamp()
+                      body: text
                   }).catch(() => {})
               );
           });
@@ -31835,7 +31868,7 @@ window.switchAdminTab = function(tab) {
 <script src="profile-theme.js?v=SNS-2026-ALBUM-PRIVACY-001"></script>
 
 <!-- ── Shadow Nexus Platform Upgrade (Status, Announcements, Search, Security, Maintenance, Audit) ── -->
-<script src="shadow-nexus-upgrade.js?v=SNS-2026-PUSHPWA-001"></script>
+<script src="shadow-nexus-upgrade.js?v=SNS-2026-NOTIF-FIX-001"></script>
 
 
 <!-- ████████████████████████████████████████████████████████████
@@ -32280,8 +32313,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-PUSHPWA-001';
-  var SW_VER   = 'v132';
+  var BUILD_ID = 'SNS-2026-NOTIF-FIX-001';
+  var SW_VER   = 'v133';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32559,10 +32592,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-PUSHPWA-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-NOTIF-FIX-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v132' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v133' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32677,7 +32710,7 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-PUSHPWA-001';
+  var _SNX_BUILD    = 'SNS-2026-NOTIF-FIX-001';
   var _SNX_SW_VER   = 'v117';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
@@ -34336,7 +34369,7 @@ window.snxFounderPanelCleanup = (function() {
      Must load AFTER snx-adaptive-performance.js so getPerfMode() works.
      Build: SNS-2026-STAGE2B-001
      ═══════════════════════════════════════════════════════════ -->
-<script src="snx-feature-loader.js?v=SNS-2026-PUSHPWA-001"></script>
+<script src="snx-feature-loader.js?v=SNS-2026-NOTIF-FIX-001"></script>
 <!-- Shadow Nexus TV creator credit on profiles (small, read-only; removable) -->
 <script src="snx-tv-credit.js?v=SNS-2026-TV-CREDIT-001" defer></script>
 
