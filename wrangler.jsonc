@@ -12,6 +12,13 @@
     }
   ],
 
+  // Workers AI + the KV store used for AI counters. Keep these here: a deploy
+  // removes any binding that is missing from this file.
+  "ai": { "binding": "AI" },
+  "kv_namespaces": [
+    { "binding": "AI_RL", "id": "2b65e37116304cb88c861bae2fc5c7a4" }
+  ],
+
   "vars": {
     "LIVEKIT_URL": "wss://chris-oxi8fwap.livekit.cloud",
     "SNX_ORIGIN":  "https://shadownexussocial.online",
