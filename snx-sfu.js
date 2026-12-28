@@ -902,11 +902,25 @@ function _loadLkSdk() {
   return _lkSdkPromise;
 }
 
+// LIVE-H264-001: most phones encode H.264 in hardware (cooler, smoother), so
+// use it when this device can send it, else VP8. A device whose H.264 encoder
+// turned out not to work stays on VP8 for 30 days.
+const _H264_BAD_KEY = 'snxLiveH264Bad';
+const _H264_CHECK_MS = 6000;   // no picture after this long → switch to VP8
+function _lkVideoCodec() {
+  try { if (Date.now() - Number(localStorage.getItem(_H264_BAD_KEY) || 0) < 30 * 86400e3) return 'vp8'; } catch (_) {}
+  try {
+    const caps = RTCRtpSender.getCapabilities('video');
+    if (caps && caps.codecs.some(c => /^video\/h264$/i.test(c.mimeType))) return 'h264';
+  } catch (_) {}
+  return 'vp8';
+}
+
 // LIVE-QUALITY-001: LiveKit's defaults cap a 720p camera at 1.7 Mbps and give
 // up sharpness first when the upload is tight. Send more, and balance
 // sharpness against smoothness. The smaller copies stay light so a weak upload
 // can still carry the full-size one.
-function _lkVideoPublishOptions(lk, track, role) {
+function _lkVideoPublishOptions(lk, track, role, codec) {
   let w = 0, h = 0;
   try { const s = track.getSettings(); w = s.width || 0; h = s.height || 0; } catch (_) {}
   const short = Math.min(w, h) || 720;
@@ -916,6 +930,7 @@ function _lkVideoPublishOptions(lk, track, role) {
     : short >= 540 ? 1500000 : 900000;
   return {
     simulcast: true,
+    videoCodec: codec,
     videoEncoding: { maxBitrate, maxFramerate: 30 },
     videoSimulcastLayers: [
       new lk.VideoPreset(320, 180, 180000, 20),
@@ -1100,10 +1115,15 @@ class _LiveKitProvider {
     const audioTracks = stream ? stream.getAudioTracks() : [];
     let published = 0;
     for (const t of videoTracks.slice(0, 1)) {
-      const pub = await room.localParticipant.publishTrack(t, Object.assign(
-        { source: Track.Source.Camera, name: 'camera' }, _lkVideoPublishOptions(lk, t, this._role)));
-      this._localVidPub = pub && pub.track; published++;
-      if (!t.enabled && this._localVidPub) await this._localVidPub.mute();
+      const codec = _lkVideoCodec();
+      try {
+        await this._publishCamera(lk, t, codec);
+      } catch (e) {
+        if (codec === 'vp8') throw e;
+        console.warn('[SNX-SFU/LiveKit] H.264 publish failed, using VP8:', e && e.message);
+        await this._publishCamera(lk, t, 'vp8');
+      }
+      published++;
     }
     for (const t of audioTracks.slice(0, 1)) {
       const pub = await room.localParticipant.publishTrack(t, { source: Track.Source.Microphone, name: 'microphone' });
@@ -1114,7 +1134,53 @@ class _LiveKitProvider {
     console.log('[SNX-SFU/LiveKit] Local stream published (' + published + ' tracks)');
   }
 
+  // LIVE-H264-001: publish the camera with one codec.
+  async _publishCamera(lk, t, codec) {
+    const pub = await this._room.localParticipant.publishTrack(t, Object.assign(
+      { source: lk.Track.Source.Camera, name: 'camera' }, _lkVideoPublishOptions(lk, t, this._role, codec)));
+    const track = pub && pub.track;
+    this._localVidPub = track;
+    if (!t.enabled && track) await track.mute();
+    console.log('[SNX-SFU/LiveKit] Camera published with', codec);
+    if (codec === 'h264' && track) this._watchH264(lk, t, track);
+  }
+
+  // LIVE-H264-001: some phones offer H.264 but their encoder never produces a
+  // frame. Once a picture is wanted (camera on, connected, someone watching)
+  // and none is encoded for _H264_CHECK_MS, publish again with VP8.
+  _watchH264(lk, t, track) {
+    clearInterval(this._h264Timer);
+    let waited = 0, busy = false;
+    const timer = this._h264Timer = setInterval(async () => {
+      if (busy) return;
+      const stop = () => clearInterval(timer);
+      if (this._destroyed || this._localVidPub !== track || t.readyState === 'ended') return stop();
+      busy = true;
+      try {
+        const sender = track.sender;
+        const wanted = sender && t.enabled && !t.muted && !track.isMuted && document.visibilityState === 'visible'
+          && this._room.state === lk.ConnectionState.Connected
+          && (sender.getParameters().encodings || []).some(e => e.active !== false);
+        if (!wanted) { waited = 0; return; }
+        let frames = 0;
+        (await sender.getStats()).forEach(r => { if (r.type === 'outbound-rtp') frames += r.framesEncoded || 0; });
+        if (frames > 0) return stop();
+        waited += 1000;
+        if (waited < _H264_CHECK_MS || this._destroyed || this._localVidPub !== track) return;
+        stop();
+        console.warn('[SNX-SFU/LiveKit] H.264 sent no picture — switching to VP8');
+        try { localStorage.setItem(_H264_BAD_KEY, String(Date.now())); } catch (_) {}
+        await this._room.localParticipant.unpublishTrack(track, false);
+        if (this._destroyed || this._localVidPub !== track) return;
+        await this._publishCamera(lk, t, 'vp8');
+      } catch (e) {
+        console.warn('[SNX-SFU/LiveKit] H.264 check:', e && e.message);
+      } finally { busy = false; }
+    }, 1000);
+  }
+
   unpublishLocalStream() {
+    clearInterval(this._h264Timer);
     const room = this._room;
     if (!room) return;
     if (this._localVidPub) {
@@ -1162,6 +1228,7 @@ class _LiveKitProvider {
 
   destroy() {
     this._destroyed = true;
+    clearInterval(this._h264Timer);
     if (this._room) {
       try { this._room.disconnect(false); } catch (_) {}   // false: keep the app's camera/mic running
       this._room = null;

@@ -111,7 +111,7 @@
       label: 'LIVE',
       css:  ['live.css?v=SNS-2026-LIVEKIT-001'],
       scripts: [
-        'snx-sfu.js?v=SNS-2026-LIVE-QUALITY-001'
+        'snx-sfu.js?v=SNS-2026-LIVE-H264-001'
       ],
       esModules: [
         'live.js?v=SNS-2026-LIVE-QUALITY-001'
