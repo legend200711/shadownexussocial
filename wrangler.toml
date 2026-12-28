@@ -11,10 +11,21 @@ account_id = "f276c4406b82d3c1e35efed1ef486235"
 binding = "BUCKET"
 bucket_name = "legend"
 
+# ── Workers AI + the KV store used for AI counters ───────────────────────────
+# Keep in sync with wrangler.jsonc: a deploy removes any missing binding.
+[ai]
+binding = "AI"
+
+[[kv_namespaces]]
+binding = "AI_RL"
+id = "2b65e37116304cb88c861bae2fc5c7a4"
+
 # ── LiveKit credentials (stored as encrypted Worker secrets, not in this file) ─
 # Provisioned via: wrangler secret put LIVEKIT_API_KEY / LIVEKIT_API_SECRET
 [vars]
 LIVEKIT_URL = "wss://chris-oxi8fwap.livekit.cloud"
+SNX_ORIGIN = "https://shadownexussocial.online"
+SNX_ORIGIN2 = "https://chrislegendofshadows.com"
 
 # ── Cloudflare Security Notes ─────────────────────────────────────────────────
 # Enable these in the Cloudflare Dashboard for full protection:
