@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-LIVE-H264-001">
+<meta name="snx-commit" content="SNS-2026-GLITCH-FIX-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -100,6 +100,17 @@
      every 2 min while the app is on screen) is under 5 min old.
      Invisible users always read as offline to others.
      ══════════════════════════════════════════════════════════════ -->
+<script>
+/* GLITCH-FIX-001: put any text safely inside onclick="fn('…')". HTML escaping
+   alone is not enough: an apostrophe or line break ended the string, so the
+   button did nothing (and a crafted name could run code). */
+window.snxJsArg = function (v) {
+  return String(v == null ? '' : v)
+    .replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '').replace(/\n/g, '\\n')
+    .replace(/[\u2028\u2029]/g, ' ')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+};
+</script>
 <script>
 (function () {
   'use strict';
@@ -12055,7 +12066,7 @@ body.arcade-fs-ios body::after { display:none !important; }
 <script type="module">
   import { initializeApp, getApps, getApp } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-app.js";
   import { getAuth, setPersistence, browserLocalPersistence, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, reauthenticateWithCredential, EmailAuthProvider } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-auth.js";
-  import { getFirestore, doc, setDoc, getDoc, getDocFromCache, getDocFromServer, updateDoc, deleteDoc, collection, collectionGroup, addDoc, query, orderBy, limit, startAfter, onSnapshot, arrayUnion, arrayRemove, runTransaction, where, getDocs, writeBatch, increment, serverTimestamp, enableNetwork, disableNetwork, deleteField } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
+  import { getFirestore, doc, setDoc, getDoc, getDocFromCache, getDocFromServer, updateDoc, deleteDoc, collection, collectionGroup, addDoc, query, orderBy, limit, startAfter, startAt, endAt, documentId, onSnapshot, arrayUnion, arrayRemove, runTransaction, where, getDocs, writeBatch, increment, serverTimestamp, enableNetwork, disableNetwork, deleteField } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
   import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-messaging.js";
   import { getDatabase as _getRtdb, ref as _rtdbRef, set as _rtdbSet, remove as _rtdbRemove, get as _rtdbGet, onDisconnect as _rtdbOnDisconnect, serverTimestamp as _rtdbServerTimestamp, onValue as _rtdbOnValue, off as _rtdbOff, query as _rtdbQuery, orderByChild as _rtdbOrderByChild, equalTo as _rtdbEqualTo } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-database.js";
   import { getStorage, ref as _storageRef, uploadBytesResumable, getDownloadURL, deleteObject } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-storage.js";
@@ -12190,7 +12201,7 @@ body.arcade-fs-ios body::after { display:none !important; }
   // ── Full Firestore namespace for feature scripts ──
   window._snxFirestore = {
       db, doc, getDoc, getDocFromCache, getDocFromServer, setDoc, updateDoc, deleteDoc,
-      collection, collectionGroup, addDoc, query, orderBy, limit, startAfter,
+      collection, collectionGroup, addDoc, query, orderBy, limit, startAfter, startAt, endAt, documentId,
       onSnapshot, arrayUnion, arrayRemove, runTransaction, where, getDocs, writeBatch, increment,
       serverTimestamp, enableNetwork, disableNetwork,
   };
@@ -14745,6 +14756,12 @@ body.arcade-fs-ios body::after { display:none !important; }
       return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   }
   window._snxEscFeed = escFeed;
+  // Used by navTo, the family invite search, post editing and member search,
+  // which live in other <script> blocks (GLITCH-FIX-001)
+  window.renderFriendsPage = renderFriendsPage;
+  window.renderPostText    = renderPostText;
+  window.buildBadgeHtml    = buildBadgeHtml;
+  window.escFeed           = escFeed;
 
   /* ── buildBadgeHtml ─────────────────────────────────────────────────────
      Returns one or more .badge-inline spans for the given badges array.
@@ -16119,6 +16136,7 @@ body.arcade-fs-ios body::after { display:none !important; }
   let _friendPresenceUnsubs = [];
 
   async function renderFriendsPage() {
+      if (!currentUser) return;   // guests: nothing to load
       // Cancel previous RTDB presence listeners before re-rendering
       _friendPresenceUnsubs.forEach(fn => { try { fn(); } catch(_) {} });
       _friendPresenceUnsubs = [];
@@ -19274,6 +19292,7 @@ body.arcade-fs-ios body::after { display:none !important; }
        Called after mutating the messages array so the inbox preview stays accurate.
        Returns an update object to merge into the chat doc, or {} if no update needed.
     ─────────────────────────────────────────────────────────────────────────── */
+    window._ibLastMsgUpdate = _ibLastMsgUpdate;   // also used by window.deleteMessage (inbox module)
     function _ibLastMsgUpdate(msgs, deletedIdx, currentUid) {
         const isLast = deletedIdx === msgs.length - 1;
         if (!isLast) return {}; // not the last message — no preview change needed
@@ -20856,7 +20875,7 @@ body.arcade-fs-ios body::after { display:none !important; }
               const controls=document.createElement('div'); controls.className='admin-badge-controls';
               ADMIN_BADGES.forEach(b=>{ const has=(u.badges||[]).includes(b.key); const btn=document.createElement('button'); btn.className=`admin-badge-btn ${b.cls.replace('badge-','')} ${has?'has-badge':''}`; btn.innerHTML=`${b.icon} ${b.label}`; btn.title=(has?'Remove ':'Award ')+b.label; btn.style.cssText='font-size:10px;padding:3px 10px;border-radius:14px;cursor:pointer;font-weight:700;'; btn.onclick=()=>toggleUserBadge(u.uid,b.key,btn); controls.appendChild(btn); });
               const actions=document.createElement('div'); actions.className='admin-action-btns';
-              actions.innerHTML=`<button class="btn-admin-msg" onclick="if(typeof window.ipcOpen==='function')window.ipcOpen('${u.uid}')">💬 DM</button><button onclick="viewProfile('${u.uid}')">👤 View</button>${u.suspended?`<button class="btn-admin-restore" onclick="adminRestoreUser('${u.uid}','${escFeed(u.displayName)}')">✅ Restore</button>`:`<button class="btn-admin-suspend" onclick="adminSuspendUser('${u.uid}','${escFeed(u.displayName)}')">🚫 Suspend</button>`}<button class="btn-admin-delete" onclick="adminDeleteUser('${u.uid}','${escFeed(u.displayName)}')">🗑 Delete</button>`;
+              actions.innerHTML=`<button class="btn-admin-msg" onclick="if(typeof window.ipcOpen==='function')window.ipcOpen('${u.uid}')">💬 DM</button><button onclick="viewProfile('${u.uid}')">👤 View</button>${u.suspended?`<button class="btn-admin-restore" onclick="adminRestoreUser('${u.uid}','${snxJsArg(u.displayName)}')">✅ Restore</button>`:`<button class="btn-admin-suspend" onclick="adminSuspendUser('${u.uid}','${snxJsArg(u.displayName)}')">🚫 Suspend</button>`}<button class="btn-admin-delete" onclick="adminDeleteUser('${u.uid}','${snxJsArg(u.displayName)}')">🗑 Delete</button>`;
               info.appendChild(nameRow); info.appendChild(meta); info.appendChild(controls); info.appendChild(actions);
               row.appendChild(av); row.appendChild(info); listEl.appendChild(row);
           });
@@ -20990,7 +21009,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           snap.forEach(pDoc=>{
               const p=pDoc.data();
               const card=document.createElement('div'); card.className='admin-post-card';
-              card.innerHTML=`<div style="font-size:12px;color:#6a90b8;margin-bottom:4px;"><b style="color:#00AEEF">${escFeed(p.authorName||'?')}</b> · ${p.timestamp?new Date(p.timestamp).toLocaleDateString():''}${p.reportCount?` <span style="color:#ff4466;">🚨 ${p.reportCount} reports</span>`:''}</div><div style="font-size:13px;color:#d8eeff;">${escFeed((p.text||'').substring(0,200))}</div><div class="admin-post-actions"><button onclick="adminDeletePost('${pDoc.id}','${escFeed(p.authorName||'')}')">🗑 Delete</button><button onclick="viewProfile('${p.uid||''}')">👤 Author</button></div>`;
+              card.innerHTML=`<div style="font-size:12px;color:#6a90b8;margin-bottom:4px;"><b style="color:#00AEEF">${escFeed(p.authorName||'?')}</b> · ${p.timestamp?new Date(p.timestamp).toLocaleDateString():''}${p.reportCount?` <span style="color:#ff4466;">🚨 ${p.reportCount} reports</span>`:''}</div><div style="font-size:13px;color:#d8eeff;">${escFeed((p.text||'').substring(0,200))}</div><div class="admin-post-actions"><button onclick="adminDeletePost('${pDoc.id}','${snxJsArg(p.authorName||'')}')">🗑 Delete</button><button onclick="viewProfile('${p.uid||''}')">👤 Author</button></div>`;
               box.appendChild(card);
           });
       }catch(e){box.innerHTML=`<div class="empty-state" style="color:#ff5566;">${escFeed(e.message)}</div>`;}
@@ -21087,7 +21106,7 @@ body.arcade-fs-ios body::after { display:none !important; }
           const snap=await getDocs(q);
           if(snap.empty){box.innerHTML='<div class="empty-state">No suspended users.</div>';return;}
           box.innerHTML='';
-          snap.forEach(d=>{const u=d.data();const el=document.createElement('div');el.style.cssText='display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid rgba(255,51,102,0.15);';el.innerHTML=`<div style="font-size:13px;flex:1;color:#ffaaaa;"><b>${escFeed(u.displayName||'?')}</b> @${escFeed(u.username||'')}</div><button class="btn-admin-restore" onclick="adminRestoreUser('${u.uid}','${escFeed(u.displayName||'')}')">✅ Restore</button>`;box.appendChild(el);});
+          snap.forEach(d=>{const u=d.data();const el=document.createElement('div');el.style.cssText='display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid rgba(255,51,102,0.15);';el.innerHTML=`<div style="font-size:13px;flex:1;color:#ffaaaa;"><b>${escFeed(u.displayName||'?')}</b> @${escFeed(u.username||'')}</div><button class="btn-admin-restore" onclick="adminRestoreUser('${u.uid}','${snxJsArg(u.displayName||'')}')">✅ Restore</button>`;box.appendChild(el);});
       }catch(e){box.innerHTML=`<div class="empty-state" style="color:#ff5566;">${escFeed(e.message)}</div>`;}
   };
   window.adminToggleFeature = async function(key,val) {
@@ -21685,7 +21704,7 @@ body.arcade-fs-ios body::after { display:none !important; }
                   </div>
                   <div class="profile-fl-actions">
                       <button title="Send message" style="font-size:13px;padding:5px 10px;border-radius:10px;" onclick="if(typeof window.ipcOpen==='function')window.ipcOpen('${u.uid}')">💬</button>
-                      ${isSelf ? `<button style="background:rgba(255,51,102,0.07);border-color:rgba(255,51,102,0.3);color:#ff88aa;font-size:11px;padding:5px 10px;border-radius:10px;" onclick="window.snxRemoveFriend('${u.uid}','${escFeed(u.displayName||'')}')">✕ Remove</button>` : ''}
+                      ${isSelf ? `<button style="background:rgba(255,51,102,0.07);border-color:rgba(255,51,102,0.3);color:#ff88aa;font-size:11px;padding:5px 10px;border-radius:10px;" onclick="window.snxRemoveFriend('${u.uid}','${snxJsArg(u.displayName||'')}')">✕ Remove</button>` : ''}
                   </div>`;
               listEl.appendChild(card);
           });
@@ -22700,7 +22719,7 @@ async function snxLoadProfileWall(uid) {
                     if (_kind === 'video') {
                         return `<video src="${_esc(mu)}" controls playsinline preload="metadata" style="max-height:220px;border-radius:10px;flex-shrink:0;scroll-snap-align:start;"></video>`;
                     }
-                    return `<img src="${_esc(mu)}" alt="media" loading="lazy" decoding="async" onclick="openMediaViewer('image','${_esc(mu)}')" style="max-height:220px;cursor:pointer;">`;
+                    return `<img src="${_esc(mu)}" alt="media" loading="lazy" decoding="async" onclick="openMediaViewer('image','${snxJsArg(mu)}')" style="max-height:220px;cursor:pointer;">`;
                 }).join('');
                 const _allAudio = w.mediaUrls.every(u => _wallMediaKind(u, '') === 'audio');
                 mediaHTML = _allAudio
@@ -22715,7 +22734,7 @@ async function snxLoadProfileWall(uid) {
                 } else if (_kind === 'video') {
                     mediaHTML = `<div class="post-video-card"><video class="post-media-video" src="${_esc(mu)}" controls playsinline preload="metadata"></video></div>`;
                 } else {
-                    mediaHTML = `<img class="post-media-preview" src="${_esc(mu)}" alt="photo" loading="lazy" decoding="async" onclick="openMediaViewer('image','${_esc(mu)}')" style="margin-top:8px;cursor:pointer;">`;
+                    mediaHTML = `<img class="post-media-preview" src="${_esc(mu)}" alt="photo" loading="lazy" decoding="async" onclick="openMediaViewer('image','${snxJsArg(mu)}')" style="margin-top:8px;cursor:pointer;">`;
                 }
             }
 
@@ -22759,7 +22778,7 @@ async function snxLoadProfileWall(uid) {
                         ${iLiked ? '❤️' : '🤍'} <span id="pwlcount-${w.id}">${likeCount}</span>
                     </button>
                     <button class="snx-pwall-social-btn share-btn"
-                            onclick="snxShareWallPost('${w.id}','${uid}','${_esc(w.text || '')}','${_esc(w.mediaUrl || '')}')">
+                            onclick="snxShareWallPost('${w.id}','${uid}','${snxJsArg(w.text || '')}','${snxJsArg(w.mediaUrl || '')}')">
                         📤 Share
                     </button>
                     <button class="snx-pwall-social-btn"
@@ -23484,7 +23503,9 @@ function closeFamilyInviteModal() {
 }
 async function renderFamilyInviteSearch(q) {
     const box = document.getElementById('familyInviteResults');
-    if (!box || !currentUser) return;
+    const currentUser = window._snxCurrentUser;
+    const { db, doc, getDoc } = window._snxFirestore || {};
+    if (!box || !currentUser || !db) return;
     box.innerHTML = '<div style="font-size:12px;color:#3a5a7a;padding:8px 0;">Loading friends…</div>';
     try {
         const snap = await getDoc(doc(db,'users',currentUser.uid));
@@ -26162,7 +26183,7 @@ function _supportStopCanvas() {
                       <button class="btn-mod-dismiss" onclick="modResolveReport('${rid}','dismiss')">✓ Dismiss</button>
                       <button class="btn-mod-hide"    onclick="modResolveReport('${rid}','hide')">🙈 Hide Content</button>
                       <button class="btn-mod-remove"  onclick="modResolveReport('${rid}','remove')">🗑 Remove Content</button>
-                      ${type !== 'user' ? '' : `<button class="btn-mod-mute" onclick="modMuteUser('${esc(r.targetId||'')}','${esc(r.targetName||'')}')">🔇 Mute 24h</button>`}
+                      ${type !== 'user' ? '' : `<button class="btn-mod-mute" onclick="modMuteUser('${esc(r.targetId||'')}','${snxJsArg(r.targetName||'')}')">🔇 Mute 24h</button>`}
                   </div>
               </div>`);
           });
@@ -26248,7 +26269,7 @@ function _supportStopCanvas() {
                   <div class="mod-muted-avatar">${esc((u.displayName||'?')[0])}</div>
                   <div class="mod-muted-name">${esc(u.displayName||u.username||u.uid)}</div>
                   <span class="mod-muted-until">Until ${until}</span>
-                  <button class="btn-mod-unmute" onclick="modUnmuteUser('${esc(u.uid||d.id)}','${esc(u.displayName||'')}')">Unmute</button>
+                  <button class="btn-mod-unmute" onclick="modUnmuteUser('${esc(u.uid||d.id)}','${snxJsArg(u.displayName||'')}')">Unmute</button>
               </div>`);
           });
       } catch(e) { listEl.innerHTML = '<div class="empty-state">Could not load.</div>'; }
@@ -26420,7 +26441,7 @@ function _supportStopCanvas() {
                   <div class="mod-muted-avatar">${esc((u.displayName||'?')[0])}</div>
                   <span class="mod-muted-name">${esc(u.displayName||u.username||u.uid)} <span style="font-size:10px;color:#6a90b8;">@${esc(u.username||u.uid)}</span></span>
                   ${warnCount ? `<span class="mod-muted-until">⚠️ ${warnCount} warning${warnCount>1?'s':''}</span>` : ''}
-                  <button class="btn-mod-mute" onclick="modIssueWarning('${esc(u.uid)}','${esc(u.displayName||'')}')">⚠️ Warn</button>
+                  <button class="btn-mod-mute" onclick="modIssueWarning('${esc(u.uid)}','${snxJsArg(u.displayName||'')}')">⚠️ Warn</button>
               </div>`);
           });
       } catch(e) { listEl.innerHTML = '<div class="empty-state">Error.</div>'; }
@@ -26727,8 +26748,8 @@ function _supportStopCanvas() {
                       <div class="adm-user-handle">@${esc(u.username||u.uid)} · ${u.role||'member'}${susp?' · 🔴 Suspended':''}</div>
                       <div class="adm-action-btns">
                           ${susp
-                            ? `<button class="btn-adm-restore" onclick="admRestoreUser('${esc(u.uid)}','${esc(u.displayName||'')}')">✅ Restore</button>`
-                            : `<button class="btn-adm-suspend" onclick="admSuspendUser('${esc(u.uid)}','${esc(u.displayName||'')}')">🚫 Suspend</button>`
+                            ? `<button class="btn-adm-restore" onclick="admRestoreUser('${esc(u.uid)}','${snxJsArg(u.displayName||'')}')">✅ Restore</button>`
+                            : `<button class="btn-adm-suspend" onclick="admSuspendUser('${esc(u.uid)}','${snxJsArg(u.displayName||'')}')">🚫 Suspend</button>`
                           }
                           <button class="btn-adm-msg" onclick="viewProfile('${esc(u.uid)}')">👤 Profile</button>
                       </div>
@@ -26793,7 +26814,7 @@ function _supportStopCanvas() {
                   <div class="report-card-actions">
                       <button class="btn-mod-dismiss" onclick="admResolveReport('${rid}','dismiss')">✓ Dismiss</button>
                       <button class="btn-mod-remove"  onclick="admResolveReport('${rid}','remove')">🗑 Remove</button>
-                      ${type === 'user' ? `<button class="btn-adm-suspend" onclick="admSuspendUser('${esc(r.targetId||'')}','${esc(r.targetName||'')}')">🚫 Suspend</button>` : ''}
+                      ${type === 'user' ? `<button class="btn-adm-suspend" onclick="admSuspendUser('${esc(r.targetId||'')}','${snxJsArg(r.targetName||'')}')">🚫 Suspend</button>` : ''}
                   </div>
               </div>`);
           });
@@ -29385,7 +29406,7 @@ window._arcadeRenderProfileSection = async function(targetUid, containerEl) {
     const targetAvatar = tData.avatar || '';
     const targetName   = tData.displayName || tData.username || 'Player';
     const challengeBtn = canChallenge
-      ? `<button class="btn-challenge-game" onclick="challengeToGame('${esc(targetUid)}','${esc(targetName)}','${esc(targetAvatar)}')">⚡ Challenge</button>`
+      ? `<button class="btn-challenge-game" onclick="challengeToGame('${esc(targetUid)}','${snxJsArg(targetName)}','${snxJsArg(targetAvatar)}')">⚡ Challenge</button>`
       : '';
     const sectionDiv = document.createElement('div');
     sectionDiv.className = 'profile-arcade-section';
@@ -30929,7 +30950,7 @@ function _escHtml(s) {
                   .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 function _escAttr(s) {
-  return String(s).replace(/'/g,"\\'").replace(/\n/g,' ');
+  return window.snxJsArg(s);
 }
 
 /* ── Load history (respects current tab) ── */
@@ -31868,7 +31889,7 @@ window.switchAdminTab = function(tab) {
 <script src="profile-theme.js?v=SNS-2026-ALBUM-PRIVACY-001"></script>
 
 <!-- ── Shadow Nexus Platform Upgrade (Status, Announcements, Search, Security, Maintenance, Audit) ── -->
-<script src="shadow-nexus-upgrade.js?v=SNS-2026-LIVE-H264-001"></script>
+<script src="shadow-nexus-upgrade.js?v=SNS-2026-GLITCH-FIX-001"></script>
 
 
 <!-- ████████████████████████████████████████████████████████████
@@ -32313,8 +32334,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-LIVE-H264-001';
-  var SW_VER   = 'v135';
+  var BUILD_ID = 'SNS-2026-GLITCH-FIX-001';
+  var SW_VER   = 'v136';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32429,6 +32450,7 @@ document.addEventListener('click', function(e) {
      ──────────────────────────────────────────────────────── */
   var _BG_URL = 'assets/images/shadow-nexus-global-bg.png';
 
+  window._snxDbgRefreshBg = _snxDbgRefreshBg;   // called from an inline button
   function _snxDbgRefreshBg() {
     _dbgBgStatus = 'loading…';
     _dbgBgHttpStatus = '—';
@@ -32592,10 +32614,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-LIVE-H264-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-GLITCH-FIX-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v135' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v136' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32710,7 +32732,7 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-LIVE-H264-001';
+  var _SNX_BUILD    = 'SNS-2026-GLITCH-FIX-001';
   var _SNX_SW_VER   = 'v117';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
@@ -34369,7 +34391,7 @@ window.snxFounderPanelCleanup = (function() {
      Must load AFTER snx-adaptive-performance.js so getPerfMode() works.
      Build: SNS-2026-STAGE2B-001
      ═══════════════════════════════════════════════════════════ -->
-<script src="snx-feature-loader.js?v=SNS-2026-LIVE-H264-001"></script>
+<script src="snx-feature-loader.js?v=SNS-2026-GLITCH-FIX-001"></script>
 <!-- Shadow Nexus TV creator credit on profiles (small, read-only; removable) -->
 <script src="snx-tv-credit.js?v=SNS-2026-TV-CREDIT-001" defer></script>
 
@@ -35464,7 +35486,7 @@ window.snxFounderPanelCleanup = (function() {
      Load after all Firebase globals are available.
      Exposes: window.HollowArchives, window.HollowArchivesSeed
      ──────────────────────────────────────────────────────── -->
-<script src="hollow-archives.js?v=HA-2026-PHASE1-002"></script>
+<script src="hollow-archives.js?v=SNS-2026-GLITCH-FIX-001"></script>
 <script src="hollow-archives-seed.js?v=HA-2026-PHASE1-001"></script>
 <script>
 /**

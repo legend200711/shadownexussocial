@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-LIVE-H264-001",
-  "swVersion": "v135",
+  "buildId": "SNS-2026-GLITCH-FIX-001",
+  "swVersion": "v136",
   "deployedAt": "2026-12-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-LIVE-H264-001: Lives are sent as H.264 when the device can, with VP8 as the automatic backup."
+  "note": "SNS-2026-GLITCH-FIX-001: Fixes from a site scan: Friends page loads when opened, family invite search, Hollow Archives for guests, and buttons that broke on names with apostrophes."
 }
