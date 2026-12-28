@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-CLEANUP-001",
-  "swVersion": "v137",
+  "buildId": "SNS-2026-FOUNDER-LEAK-001",
+  "swVersion": "v138",
   "deployedAt": "2026-12-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-CLEANUP-001: Removed old backups, unused scripts and a hidden retired page. No feature changes."
+  "note": "SNS-2026-FOUNDER-LEAK-001: Founder tabs (R2 Storage, Welcome Music, Theme Engine) no longer stay on screen after leaving the Founder page."
 }

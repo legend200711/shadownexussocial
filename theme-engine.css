@@ -457,12 +457,12 @@ body {
 
 .tcc-layout {
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: 260px minmax(0, 1fr); /* minmax(0): wide content must not stretch the page */
   gap: 16px;
   min-height: 600px;
 }
 @media (max-width: 900px) {
-  .tcc-layout { grid-template-columns: 1fr; }
+  .tcc-layout { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Left sidebar */
