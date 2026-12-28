@@ -396,7 +396,7 @@
               ${status!=='published'&&!isExpired?`<button class="snx-ann-list-btn" onclick="snxAnnSetStatus('${id}','published')">📢 Publish</button>`:''}
               ${status==='published'?`<button class="snx-ann-list-btn" onclick="snxAnnSetStatus('${id}','expired')">⏹ Expire</button>`:''}
               <button class="snx-ann-list-btn" onclick="snxAnnToggleFeatured('${id}',${!!ann.featured})">${ann.featured?'📌 Unfeature':'📌 Feature'}</button>
-              <button class="snx-ann-list-btn danger" onclick="snxAnnDelete('${id}','${_esc(ann.title)}')">🗑 Delete</button>
+              <button class="snx-ann-list-btn danger" onclick="snxAnnDelete('${id}','${snxJsArg(ann.title)}')">🗑 Delete</button>
             </div>
           </div>`;
         box.appendChild(item);

@@ -814,7 +814,7 @@ window.snxJoinLive=function(roomId,hostId){
               +'<div><div style="font-size:13px;font-weight:600;color:#e0f0ff;">'+_esc(data.displayName||'User')+'</div>'
               +'<div style="font-size:11px;color:#3a6a9a;">@'+_esc(data.username||'')+'</div></div></div>';
           } else if(r.type==='music'){
-            html+='<div class="snx-music-post-card" onclick="SNXPlayer&&SNXPlayer.play({url:\''+_esc(data.downloadURL||data.musicUrl||data.url||'')+'\',title:\''+_esc(data.title||'Track')+'\',artist:\''+_esc(data.artist||'')+'\',artUrl:\''+_esc(data.artUrl||data.coverImage||'')+'\',id:\''+_esc(id)+'\'})">'
+            html+='<div class="snx-music-post-card" onclick="SNXPlayer&&SNXPlayer.play({url:\''+snxJsArg(data.downloadURL||data.musicUrl||data.url||'')+'\',title:\''+snxJsArg(data.title||'Track')+'\',artist:\''+snxJsArg(data.artist||'')+'\',artUrl:\''+snxJsArg(data.artUrl||data.coverImage||'')+'\',id:\''+_esc(id)+'\'})">'
               +'<div class="snx-music-card-art" style="'+(data.artUrl||data.coverImage?'background-image:url('+_esc(data.artUrl||data.coverImage)+');background-size:cover;':'')+'">'+((data.artUrl||data.coverImage)?'':'🎵')+'</div>'
               +'<div class="snx-music-card-info"><div class="snx-music-card-title">'+_esc(data.title||'Track')+'</div><div class="snx-music-card-artist">'+_esc(data.artist||'')+'</div></div>'
               +'<button class="snx-music-play-btn">▶</button></div>';

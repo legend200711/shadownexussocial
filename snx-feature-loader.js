@@ -82,7 +82,7 @@
       // snx-radio.css already loaded by the 'radio' feature
       scripts: [
         'snx-broadcast-engine.js?v=SNS-2026-BROADCAST-001',
-        'snx-radio-studio.js?v=SNS-2026-RADIO-PAGE-001'
+        'snx-radio-studio.js?v=SNS-2026-GLITCH-FIX-001'
       ],
       dependsOn: ['radio'],
       init: null

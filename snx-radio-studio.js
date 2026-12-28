@@ -1080,7 +1080,7 @@ function _renderTrackLibrary(listEl, docs) {
       ${t.enabled !== false ? 'DISABLE' : 'ENABLE'}
     </button>
     <button class="snxrs-btn snxrs-btn--red snxrs-btn--sm"
-            onclick="SNXRadioStudio._deleteTrack('${_esc(t.id)}', '${_esc(t.title || '')}')">
+            onclick="SNXRadioStudio._deleteTrack('${_esc(t.id)}', '${snxJsArg(t.title || '')}')">
       🗑 DELETE
     </button>
   </div>
@@ -1209,7 +1209,7 @@ function _renderPlaylistsList(listEl, docs) {
       ${pl.enabled !== false ? 'DISABLE' : 'ENABLE'}
     </button>
     <button class="snxrs-btn snxrs-btn--red snxrs-btn--sm"
-            onclick="SNXRadioStudio._deletePlaylist('${_esc(pl.id)}', '${_esc(pl.name || pl.id)}')">
+            onclick="SNXRadioStudio._deletePlaylist('${_esc(pl.id)}', '${snxJsArg(pl.name || pl.id)}')">
       🗑
     </button>
   </div>
@@ -1520,7 +1520,7 @@ function _renderProgramsList(listEl, docs) {
       ${prog.enabled !== false ? 'DISABLE' : 'ENABLE'}
     </button>
     <button class="snxrs-btn snxrs-btn--red snxrs-btn--sm"
-            onclick="SNXRadioStudio._deleteProgram('${_esc(prog.id)}', '${_esc(prog.name || '')}')">
+            onclick="SNXRadioStudio._deleteProgram('${_esc(prog.id)}', '${snxJsArg(prog.name || '')}')">
       🗑
     </button>
   </div>
@@ -2308,7 +2308,7 @@ function _renderSubmissions() {
       ? `<button class="snxrs-btn snxrs-btn--sm snxrs-btn--red"
            onclick="window.SNXRadioStudio._subReject('${_esc(s._id)}')">✗ Reject</button>` : '';
     const deleteBtn  = `<button class="snxrs-btn snxrs-btn--sm snxrs-btn--red"
-           onclick="window.SNXRadioStudio._subDelete('${_esc(s._id)}', '${_esc(s.songTitle || '')}')">🗑</button>`;
+           onclick="window.SNXRadioStudio._subDelete('${_esc(s._id)}', '${snxJsArg(s.songTitle || '')}')">🗑</button>`;
     const listenBtn  = s.audioUrl
       ? `<a class="snxrs-btn snxrs-btn--sm" href="${_esc(s.audioUrl)}" target="_blank" rel="noopener">▶ Listen</a>` : '';
     const addToLibBtn = status === 'approved'

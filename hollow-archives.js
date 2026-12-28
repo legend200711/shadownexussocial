@@ -119,6 +119,8 @@
         if (!listEl) return;
         listEl.innerHTML = _spinnerHTML();
         try {
+            // Guests never trigger the sign-in boot, so make sure it has run
+            if (!global._haFS && typeof global._bootHollowArchives === 'function') global._bootHollowArchives();
             var constraints = [
                 _where('status', '==', 'published'),
                 _orderBy('publishedAt', 'desc'),
