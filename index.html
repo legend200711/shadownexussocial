@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="snx-commit" content="SNS-2026-GLITCH-FIX-001">
+<meta name="snx-commit" content="SNS-2026-CLEANUP-001">
 <title>Shadow Nexus Social — Stay Legendary 🌑🔥</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 
@@ -10967,292 +10967,6 @@ body.arcade-fs-ios body::after { display:none !important; }
 </div><!-- end administratorPage -->
 
 
-<!-- studioPage: legacy dead page stub — hidden, never rendered. Old deep links are ignored. -->
-<div class="page" id="studioPage" style="display:none;">
-  <div style="display:none;">
-
-      <!-- ══ ENTRANCE HEADER ══ -->
-      <header class="mh2-entrance">
-        <div class="mh2-entrance-eyebrow">SHADOW NEXUS SOCIAL</div>
-        <div class="mh2-entrance-title">
-          MUSIC HUB
-          <em>SOUND REALM</em>
-        </div>
-        <div class="mh2-entrance-sub">MUSIC NEVER SLEEPS</div>
-        <div class="mh2-entrance-line" aria-hidden="true"></div>
-      </header>
-
-      <!-- ══ PRIMARY NAV — 5 destinations only ══ -->
-      <!-- QUEUE, PLAYING, UPLOAD are hidden panels reached through the player -->
-      <nav class="mh2-tab-bar" role="tablist" aria-label="Music Hub navigation">
-        <button class="mh2-tab-btn active" id="snxMH2TabBtn_home"      onclick="snxMH2SwitchTab('home')"      role="tab" aria-selected="true">HOME</button>
-        <button class="mh2-tab-btn"        id="snxMH2TabBtn_discover"  onclick="snxMH2SwitchTab('discover')"  role="tab" aria-selected="false">DISCOVER</button>
-        <button class="mh2-tab-btn"        id="snxMH2TabBtn_library"   onclick="snxMH2SwitchTab('library')"   role="tab" aria-selected="false">LIBRARY</button>
-        <button class="mh2-tab-btn"        id="snxMH2TabBtn_playlists" onclick="snxMH2SwitchTab('playlists')" role="tab" aria-selected="false">PLAYLISTS</button>
-        <button class="mh2-tab-btn"        id="snxMH2TabBtn_radio"     onclick="snxMH2SwitchTab('radio')"     role="tab" aria-selected="false">RADIO</button>
-        <!-- Hidden panels — not nav buttons: queue, playing, upload -->
-      </nav>
-
-      <!-- ══════════════════════════════════════════
-           HOME TAB
-      ══════════════════════════════════════════ -->
-      <div id="snxMH2Tab_home">
-
-        <!-- NEXUS PLAYER HERO — the visual center of Home -->
-        <!-- Tapping anywhere opens the full Nexus Player -->
-        <div class="mh2-hero-player" id="snxMH2HeroPlayer" onclick="snxMH2SwitchTab('playing')" role="button" tabindex="0" aria-label="Open Nexus Player">
-
-          <!-- blurred artwork glow layer -->
-          <div class="mh2-hero-glow" id="snxMH2HeroGlow"></div>
-
-          <!-- empty state -->
-          <div id="snxMH2NPEmpty" class="mh2-hero-empty">
-            <div class="mh2-hero-art-wrap">
-              <div class="mh2-hero-art-placeholder">
-                <span class="mh2-hero-art-icon">&#9835;</span>
-              </div>
-            </div>
-            <div class="mh2-hero-idle-label">Nothing playing yet</div>
-            <button class="mh2-hero-browse-btn" onclick="event.stopPropagation();snxMH2SwitchTab('library')" aria-label="Browse library">BROWSE LIBRARY</button>
-          </div>
-
-          <!-- active playing state -->
-          <div id="snxMH2NPActive" class="mh2-hero-active" style="display:none;">
-            <div class="mh2-hero-art-wrap">
-              <div class="mh2-hero-art" id="snxMH2NPCover">
-                <div class="mh2-art-fallback mh2-art-fallback--lg"><span class="mh2-art-fallback-icon">&#9835;</span></div>
-              </div>
-            </div>
-            <div class="mh2-hero-meta">
-              <div class="mh2-hero-track" id="snxMH2NPTitle"></div>
-              <div class="mh2-hero-artist" id="snxMH2NPArtist"></div>
-            </div>
-            <!-- progress — thin energy line -->
-            <div class="mh2-hero-progress">
-              <div class="mh2-hero-seek" id="snxMH2HeroSeek" onclick="event.stopPropagation();snxMH2Seek(event,this)" role="progressbar" aria-label="Progress">
-                <div class="mh2-hero-seek-fill" id="snxMH2HeroFill"></div>
-              </div>
-              <div class="mh2-hero-times">
-                <span id="snxMH2HeroCurrentTime">0:00</span>
-                <span id="snxMH2HeroDuration">0:00</span>
-              </div>
-            </div>
-            <!-- primary controls -->
-            <div class="mh2-hero-controls" onclick="event.stopPropagation()">
-              <button class="mh2-hero-btn mh2-hero-btn--sm" onclick="snxMH2Prev()" aria-label="Previous">&#9198;</button>
-              <button class="mh2-hero-btn mh2-hero-btn--play" id="snxMH2HeroPlayBtn" onclick="snxMH2PlayPause()" aria-label="Play/Pause">&#9654;</button>
-              <button class="mh2-hero-btn mh2-hero-btn--sm" onclick="snxMH2Next()" aria-label="Next">&#9197;</button>
-            </div>
-            <!-- secondary controls row -->
-            <div class="mh2-hero-secondary" onclick="event.stopPropagation()">
-              <button class="mh2-hero-sec-btn" id="snxMH2HeroShuffleBtn" onclick="snxMH2ToggleShuffle()" aria-label="Shuffle">&#128256;</button>
-              <button class="mh2-hero-sec-btn" id="snxMH2HeroRepeatBtn"  onclick="snxMH2ToggleRepeat()"  aria-label="Repeat">&#9854;</button>
-              <button class="mh2-hero-sec-btn" onclick="snxMH2SwitchTab('queue')"  aria-label="Queue">&#9776;</button>
-              <button class="mh2-hero-sec-btn" id="snxMH2HeroMuteBtn"   onclick="snxMH2ToggleMute()"   aria-label="Volume">&#128266;</button>
-            </div>
-            <!-- eq visualizer while playing -->
-            <div class="mh2-hero-eq" id="snxMH2HeroEQ" aria-hidden="true">
-              <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
-            </div>
-          </div>
-
-        </div><!-- end hero player -->
-
-        <!-- SHADOW NEXUS RADIO strip -->
-        <div class="mh2-radio-strip" onclick="snxMH2SwitchTab('radio')">
-          <div class="mh2-radio-dot" id="snxMH2HomeDot"></div>
-          <div class="mh2-radio-strip-info">
-            <div class="mh2-radio-strip-title">SHADOW NEXUS RADIO</div>
-            <div class="mh2-radio-strip-sub" id="snxMH2HomeAirLabel">OFF AIR</div>
-          </div>
-          <button class="mh2-radio-strip-btn" id="snxMH2HomeRadioBtn" onclick="event.stopPropagation();snxMH2RadioToggle()" aria-label="Toggle radio">LISTEN</button>
-        </div>
-
-        <!-- NEXUS PULSE — recently added tracks -->
-        <div class="mh2-home-section">
-          <div class="mh2-section-header">
-            <span class="mh2-section-title">&#9889; NEXUS PULSE</span>
-            <button class="mh2-section-see-all" onclick="snxMH2SwitchTab('library')" aria-label="View library">See all</button>
-          </div>
-          <div class="mh2-pulse-strip" id="snxMH2PulseStrip" aria-label="Nexus Pulse"></div>
-        </div>
-
-        <!-- FEATURED IN THE NEXUS -->
-        <div class="mh2-home-section">
-          <div class="mh2-section-header">
-            <span class="mh2-section-title">&#11088; FEATURED</span>
-            <button class="mh2-section-see-all" onclick="snxMH2SwitchTab('discover')" aria-label="Discover more">Discover more</button>
-          </div>
-          <div id="snxMH2FeaturedList">
-            <div class="mh2-empty">No featured tracks yet.</div>
-          </div>
-        </div>
-
-        <!-- PLAYLIST UNIVERSE -->
-        <div class="mh2-home-section">
-          <div class="mh2-section-header">
-            <span class="mh2-section-title">PLAYLISTS</span>
-            <button class="mh2-section-see-all" onclick="snxMH2SwitchTab('playlists')" aria-label="View all playlists">View all</button>
-          </div>
-          <div class="mh2-pl-scroll" id="snxMH2HomePlaylistScroll" aria-label="Playlists"></div>
-        </div>
-
-        <!-- RECENTLY ADDED -->
-        <div class="mh2-home-section">
-          <div class="mh2-section-header">
-            <span class="mh2-section-title">RECENTLY ADDED</span>
-            <button class="mh2-section-see-all" onclick="snxMH2SwitchTab('library')" aria-label="View full library">See all</button>
-          </div>
-          <div id="snxMH2RecentList"></div>
-        </div>
-
-        <!-- FOUNDER MUSIC MANAGEMENT -->
-        <div id="snxMH2MgmtSection" style="display:none; margin-bottom:24px;">
-          <div class="mh2-mgmt-toggle" id="snxMH2MgmtToggle" onclick="snxMH2ToggleMgmt()" role="button" tabindex="0" aria-expanded="false" aria-controls="snxMH2MgmtPanel">
-            <span aria-hidden="true">&#128081;</span>
-            <span class="mh2-mgmt-toggle-label">MUSIC MANAGEMENT</span>
-            <span class="mh2-mgmt-toggle-arrow" aria-hidden="true">&#8964;</span>
-          </div>
-          <div class="mh2-mgmt-panel" id="snxMH2MgmtPanel" role="region" aria-label="Music management">
-            <div class="mh2-mgmt-grid">
-              <button class="mh2-mgmt-btn" onclick="snxMH2SwitchTab('upload')"  aria-label="Upload music">&#11014; Upload Music</button>
-              <button class="mh2-mgmt-btn" onclick="snxMH2SwitchTab('library')" aria-label="Manage library">&#127925; Manage Library</button>
-              <button class="mh2-mgmt-btn" onclick="snxMH2SwitchTab('playlists')" aria-label="Manage playlists">&#128203; Playlists</button>
-              <button class="mh2-mgmt-btn" onclick="snxMH2SwitchTab('radio')"   aria-label="Radio control">&#128251; Radio</button>
-              <button class="mh2-mgmt-btn" onclick="snxMH2SwitchTab('queue')"   aria-label="View queue">&#127926; Queue</button>
-              <button class="mh2-mgmt-btn" onclick="snxMH2RefreshStorageHealth()" aria-label="Storage health">&#128276; Storage Health</button>
-            </div>
-            <div id="snxMH2StorageHealth" style="margin-top:12px;"></div>
-          </div>
-        </div>
-
-      </div><!-- end home tab -->
-
-      <!-- ══════════════════════════════════════════
-           DISCOVER TAB — Realms + Featured + Browse
-      ══════════════════════════════════════════ -->
-      <div id="snxMH2Tab_discover" style="display:none;" role="tabpanel" aria-label="Discover">
-
-        <!-- ENTER THE REALMS header -->
-        <div class="mh2-discover-header">
-          <div class="mh2-discover-title">ENTER THE REALMS</div>
-          <div class="mh2-discover-sub">Explore music by world</div>
-        </div>
-
-        <!-- REALM CARDS — signature feature -->
-        <div class="mh2-realms-grid" id="snxMH2RealmsGrid" role="list" aria-label="Music realms">
-          <div class="mh2-realm-card mh2-realm--volt active" data-realm="all" onclick="snxMH2FilterRealm('all','discover')" role="listitem" tabindex="0">
-            <div class="mh2-realm-card-bg"></div>
-            <div class="mh2-realm-card-icon">&#127758;</div>
-            <div class="mh2-realm-card-name">ALL REALMS</div>
-            <div class="mh2-realm-card-genre">Everything</div>
-          </div>
-          <div class="mh2-realm-card mh2-realm--volt" data-realm="rock" onclick="snxMH2FilterRealm('rock','discover')" role="listitem" tabindex="0">
-            <div class="mh2-realm-card-bg"></div>
-            <div class="mh2-realm-card-icon">&#9889;</div>
-            <div class="mh2-realm-card-name">VOLT REALM</div>
-            <div class="mh2-realm-card-genre">Rock / Metal</div>
-          </div>
-          <div class="mh2-realm-card mh2-realm--midnight" data-realm="dark" onclick="snxMH2FilterRealm('dark','discover')" role="listitem" tabindex="0">
-            <div class="mh2-realm-card-bg"></div>
-            <div class="mh2-realm-card-icon">&#127761;</div>
-            <div class="mh2-realm-card-name">MIDNIGHT</div>
-            <div class="mh2-realm-card-genre">Dark / Emotional</div>
-          </div>
-          <div class="mh2-realm-card mh2-realm--inferno" data-realm="hiphop" onclick="snxMH2FilterRealm('hiphop','discover')" role="listitem" tabindex="0">
-            <div class="mh2-realm-card-bg"></div>
-            <div class="mh2-realm-card-icon">&#128293;</div>
-            <div class="mh2-realm-card-name">INFERNO</div>
-            <div class="mh2-realm-card-genre">Rap / Hip-Hop</div>
-          </div>
-          <div class="mh2-realm-card mh2-realm--echo" data-realm="chill" onclick="snxMH2FilterRealm('chill','discover')" role="listitem" tabindex="0">
-            <div class="mh2-realm-card-bg"></div>
-            <div class="mh2-realm-card-icon">&#12316;</div>
-            <div class="mh2-realm-card-name">ECHO REALM</div>
-            <div class="mh2-realm-card-genre">Chill / Atmospheric</div>
-          </div>
-          <div class="mh2-realm-card mh2-realm--beats" data-realm="beats" onclick="snxMH2FilterRealm('beats','discover')" role="listitem" tabindex="0">
-            <div class="mh2-realm-card-bg"></div>
-            <div class="mh2-realm-card-icon">&#127897;</div>
-            <div class="mh2-realm-card-name">BEAT FORGE</div>
-            <div class="mh2-realm-card-genre">Beats / Instrumentals</div>
-          </div>
-          <div class="mh2-realm-card mh2-realm--legend" data-realm="featured" onclick="snxMH2FilterRealm('featured','discover')" role="listitem" tabindex="0">
-            <div class="mh2-realm-card-bg"></div>
-            <div class="mh2-realm-card-icon">&#128058;</div>
-            <div class="mh2-realm-card-name">LEGEND REALM</div>
-            <div class="mh2-realm-card-genre">Featured Selections</div>
-          </div>
-        </div>
-
-        <!-- Realm results — populated by JS when a realm is tapped -->
-        <div id="snxMH2DiscoverResults"></div>
-
-      </div><!-- end discover tab -->
-
-      <!-- ══════════════════════════════════════════
-           LIBRARY TAB
-      ══════════════════════════════════════════ -->
-      <div id="snxMH2Tab_library" style="display:none;" role="tabpanel" aria-label="Library">
-        <div class="mh2-lib-toolbar">
-          <input type="search" class="mh2-lib-search" placeholder="&#128269; Search the Nexus…"
-            oninput="snxMH2LibSearch(this.value)" id="snxMH2LibSearchInput" aria-label="Search music">
-          <select class="mh2-lib-filter" onchange="snxMH2LibFilter(this.value)" aria-label="Filter by provider">
-            <option value="all">All Tracks</option>
-            <option value="cloudflare">&#9729; Cloudflare R2</option>
-            <option value="supabase">&#9670; Supabase</option>
-            <option value="legacy">Legacy</option>
-          </select>
-          <span class="mh2-lib-count" id="snxMH2LibCount" aria-live="polite">0 tracks</span>
-        </div>
-        <div id="snxMH2LibraryList"></div>
-      </div>
-
-      <!-- ══════════════════════════════════════════
-           PLAYLISTS TAB
-      ══════════════════════════════════════════ -->
-      <div id="snxMH2Tab_playlists" style="display:none;" role="tabpanel" aria-label="Playlists">
-        <div class="mh2-pl-toolbar">
-          <button class="mh2-pl-create-btn" id="snxMH2CreatePlBtn" onclick="snxMH2CreatePlaylist()" style="display:none;" aria-label="Create new playlist">+ NEW PLAYLIST</button>
-        </div>
-        <div class="mh2-pl-grid" id="snxMH2PlaylistGrid" role="list" aria-label="Playlists"></div>
-      </div>
-
-      <!-- ══════════════════════════════════════════
-           RADIO TAB
-      ══════════════════════════════════════════ -->
-      <div id="snxMH2Tab_radio" style="display:none;" role="tabpanel" aria-label="Radio"></div>
-
-      <!-- ══════════════════════════════════════════
-           QUEUE — hidden panel, reached via player
-      ══════════════════════════════════════════ -->
-      <div id="snxMH2Tab_queue" style="display:none;" role="tabpanel" aria-label="Queue">
-        <div class="mh2-queue-toolbar">
-          <button class="mh2-queue-back-btn" onclick="snxMH2SwitchTab('home')" aria-label="Back to home">&#8592; Back</button>
-          <span class="mh2-queue-label">QUEUE</span>
-          <button class="mh2-queue-clear-btn" onclick="snxMH2QueueClear()" aria-label="Clear queue">Clear</button>
-        </div>
-        <div id="snxMH2QueueList"></div>
-      </div>
-
-      <!-- ══════════════════════════════════════════
-           PLAYING — hidden panel, reached via player bar
-      ══════════════════════════════════════════ -->
-      <div id="snxMH2Tab_playing" style="display:none;" role="tabpanel" aria-label="Now Playing">
-        <button class="mh2-back-btn" onclick="snxMH2SwitchTab('home')" aria-label="Back">&#8592; Back</button>
-      </div>
-
-      <!-- ══════════════════════════════════════════
-           UPLOAD — hidden panel, founder only
-      ══════════════════════════════════════════ -->
-      <div id="snxMH2Tab_upload" style="display:none;" role="tabpanel" aria-label="Upload Music">
-        <button class="mh2-back-btn" onclick="snxMH2SwitchTab('home')" aria-label="Back">&#8592; Back</button>
-        <div id="snxMH2UploadForm"></div>
-      </div>
-
-  </div><!-- end hidden stub content -->
-
-</div><!-- end studioPage redirect stub -->
 
 <!-- ████████████████████████████████████████████████████████
      𓂀  SHADOW NEXUS — NEXUS
@@ -31561,8 +31275,6 @@ window.switchAdminTab = function(tab) {
   /* ─────────────────────────────────────────────────────────────────────────
      Dead stubs for any surviving Music Hub call-sites elsewhere in this file.
   ─────────────────────────────────────────────────────────────────────────── */
-  window.snxMH2SwitchTab   = window.snxMH2SwitchTab   || function() {};
-  window.snxMH2RadioToggle = window.snxMH2RadioToggle  || function() {};
 
   /* ─────────────────────────────────────────────────────────────────────────
      LISTENING NOW WIDGET
@@ -32334,8 +32046,8 @@ document.addEventListener('click', function(e) {
   'use strict';
 
   /* ── Build identifier ─────────────────────────────────── */
-  var BUILD_ID = 'SNS-2026-GLITCH-FIX-001';
-  var SW_VER   = 'v136';
+  var BUILD_ID = 'SNS-2026-CLEANUP-001';
+  var SW_VER   = 'v137';
   window.SHADOW_NEXUS_BUILD_VERSION = BUILD_ID;
   window.SHADOW_NEXUS_SW_VERSION    = SW_VER;
 
@@ -32614,10 +32326,10 @@ document.addEventListener('click', function(e) {
 
     /* ═══ BUILD ═══ */
     o += _h('BUILD');
-    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-GLITCH-FIX-001' ? 'ok' : 'err');
+    o += _r('BUILD_ID (page)',       BUILD_ID,    BUILD_ID === 'SNS-2026-CLEANUP-001' ? 'ok' : 'err');
     o += _r('BUILD_ID (deployed)',   remoteBuild);
     o += _r('BUILD MATCH',           buildMatch,  buildMatch === 'MATCH' ? 'ok' : 'err');
-    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v136' ? 'ok' : 'warn');
+    o += _r('SW VERSION (expected)', SW_VER,      SW_VER === 'v137' ? 'ok' : 'warn');
     /* SW registration note */
     o += _r('SW VERSION (active)',   _dbgSwVer   ? _dbgSwVer + ' (build=' + _dbgSwBuild + ')' : 'querying…');
     o += _r('DISPLAY MODE',          _dbgDisplayMode);
@@ -32732,7 +32444,7 @@ document.addEventListener('click', function(e) {
 (function() {
   'use strict';
 
-  var _SNX_BUILD    = 'SNS-2026-GLITCH-FIX-001';
+  var _SNX_BUILD    = 'SNS-2026-CLEANUP-001';
   var _SNX_SW_VER   = 'v117';
   var _SNX_DEPLOY   = '2026-10-28T00:00:00Z';
   var _SNX_PROJECT  = 'horr-a08f4';
@@ -35487,7 +35199,6 @@ window.snxFounderPanelCleanup = (function() {
      Exposes: window.HollowArchives, window.HollowArchivesSeed
      ──────────────────────────────────────────────────────── -->
 <script src="hollow-archives.js?v=SNS-2026-GLITCH-FIX-001"></script>
-<script src="hollow-archives-seed.js?v=HA-2026-PHASE1-001"></script>
 <script>
 /**
  * Wire HollowArchives to Firebase after auth resolves.
@@ -35544,9 +35255,6 @@ window.snxFounderPanelCleanup = (function() {
         HollowArchives.init(fbDB, fbAuth);
         _archivesBooted = true;
 
-        if (window.HollowArchivesSeed) {
-            HollowArchivesSeed.run(fbDB).catch(function(e) { console.warn('[HA-SEED]', e); });
-        }
         console.log('[HA] Archives ready (booted via _snxOnAuthReady).');
     }
 
