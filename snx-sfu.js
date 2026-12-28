@@ -902,6 +902,29 @@ function _loadLkSdk() {
   return _lkSdkPromise;
 }
 
+// LIVE-QUALITY-001: LiveKit's defaults cap a 720p camera at 1.7 Mbps and give
+// up sharpness first when the upload is tight. Send more, and balance
+// sharpness against smoothness. The smaller copies stay light so a weak upload
+// can still carry the full-size one.
+function _lkVideoPublishOptions(lk, track, role) {
+  let w = 0, h = 0;
+  try { const s = track.getSettings(); w = s.width || 0; h = s.height || 0; } catch (_) {}
+  const short = Math.min(w, h) || 720;
+  const guest = role === 'guest';
+  const maxBitrate = short >= 1080 ? 4000000
+    : short >= 720 ? (guest ? 1800000 : 2800000)
+    : short >= 540 ? 1500000 : 900000;
+  return {
+    simulcast: true,
+    videoEncoding: { maxBitrate, maxFramerate: 30 },
+    videoSimulcastLayers: [
+      new lk.VideoPreset(320, 180, 180000, 20),
+      new lk.VideoPreset(640, 360, 600000, 30),
+    ],
+    degradationPreference: 'balanced',
+  };
+}
+
 class _LiveKitProvider {
   constructor() {
     this._room         = null;    // LiveKit Room instance
@@ -1077,7 +1100,8 @@ class _LiveKitProvider {
     const audioTracks = stream ? stream.getAudioTracks() : [];
     let published = 0;
     for (const t of videoTracks.slice(0, 1)) {
-      const pub = await room.localParticipant.publishTrack(t, { source: Track.Source.Camera, simulcast: true, name: 'camera' });
+      const pub = await room.localParticipant.publishTrack(t, Object.assign(
+        { source: Track.Source.Camera, name: 'camera' }, _lkVideoPublishOptions(lk, t, this._role)));
       this._localVidPub = pub && pub.track; published++;
       if (!t.enabled && this._localVidPub) await this._localVidPub.mute();
     }

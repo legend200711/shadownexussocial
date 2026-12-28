@@ -420,7 +420,7 @@ function _startCamera() {
     return;
   }
   var constraints = {
-    video: { facingMode: _state.cameraFacing },
+    video: { facingMode: _state.cameraFacing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
     audio: true
   };
   navigator.mediaDevices.getUserMedia(constraints)
@@ -491,7 +491,7 @@ function _startCamera() {
       _state.isMicOn = false;
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
         // Check what was denied — camera or mic
-        navigator.mediaDevices.getUserMedia({ video: { facingMode: _state.cameraFacing }, audio: false })
+        navigator.mediaDevices.getUserMedia({ video: { facingMode: _state.cameraFacing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false })
           .then(function(videoOnlyStream) {
             // Camera works but mic was denied
             videoOnlyStream.getTracks().forEach(function(t) { t.stop(); });
@@ -4049,7 +4049,7 @@ function _snxsStartCam() {
     return;
   }
   navigator.mediaDevices.getUserMedia({
-    video: { facingMode: _snxs.camFacing },
+    video: { facingMode: _snxs.camFacing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
     audio: true
   }).then(function(stream) {
     _snxs.camStream = stream;

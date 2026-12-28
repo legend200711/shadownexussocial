@@ -4293,7 +4293,7 @@ async function _guestJoinAsViewer(roomId, db, btn) {
   let guestStream;
   try {
     guestStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
     // ── DIAG STEP 4 — GUEST getUserMedia SUCCESS ──
