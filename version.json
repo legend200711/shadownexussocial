@@ -1,6 +1,6 @@
 {
-  "buildId": "SNS-2026-LIVE-QUALITY-001",
-  "swVersion": "v134",
+  "buildId": "SNS-2026-LIVE-H264-001",
+  "swVersion": "v135",
   "deployedAt": "2026-12-28T00:00:00Z",
   "project": "horr-a08f4",
   "studioVersion": "3.2.2",
@@ -36,5 +36,5 @@
   "shadowAIAdaptiveLearningFinalVersion": "SNS-2026-SHADOW-ADAPTIVE-LEARNING-FINAL-001",
   "shadowAIUnifiedRCVersion": "SR-2026-UNIFIED-AI-RC-001",
   "shadowAIUnifiedBridgeBuild": "SR-2026-STAGE2-BRIDGE-001",
-  "note": "SNS-2026-LIVE-QUALITY-001: Sharper live video. Hosts send 720p at a higher data rate, guests and the Studio cameras ask for 720p, and weak moments no longer drop sharpness first."
+  "note": "SNS-2026-LIVE-H264-001: Lives are sent as H.264 when the device can, with VP8 as the automatic backup."
 }
